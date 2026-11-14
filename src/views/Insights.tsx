@@ -4,6 +4,9 @@ import { Empty, PageHead, Spark } from '../components/ui';
 import { useData } from '../state/data';
 import { NoData, SampleBanner } from './Dashboard';
 import type { View } from '../components/Layout';
+import { useActionPanel } from '../components/ActionPanel';
+import { areaOf } from '../lib/actions';
+import { Zap } from 'lucide-react';
 
 const ICON = { anomaly: AlertCircle, performance: BarChart3, opportunity: Lightbulb, risk: AlertTriangle, milestone: Target };
 const SEV = {
@@ -14,12 +17,14 @@ const SEV = {
 };
 
 export function Insights({ go, onUpload }: { go: (v: View, a?: string) => void; onUpload: () => void }) {
-  const { model: m, dismissed, dismiss, restoreInsights } = useData();
+  const { model: m, dismissed, dismiss, restoreInsights, settings } = useData();
+  const ap = useActionPanel();
+  const acted = new Set((settings.actions ?? []).map(a => a.insightId));
   const [kind, setKind] = useState<string>('all');
   const active = m.insights.filter(i => !dismissed.includes(i.id));
   const shown = kind === 'all' ? active : active.filter(i => i.kind === kind);
   const counts = { critical: active.filter(i => i.severity === 'critical').length, warning: active.filter(i => i.severity === 'warning').length };
-  const head = <PageHead eyebrow="Insights" title="What needs a decision" sub="Found by scanning your data for anomalies, benchmark gaps, slow payers and churn. Each comes with the evidence and a next step."
+  const head = <PageHead eyebrow="Insights" title="What needs a decision" sub="Found by scanning every source on its own and joined together. Each comes with the evidence, where it went wrong, who owns it, and one click to email them, book a meeting or add follow-ups."
     right={<div className="flex gap-2 flex-wrap">{counts.critical > 0 && <span className="chip chip-bad">{counts.critical} critical</span>}{counts.warning > 0 && <span className="chip chip-warn">{counts.warning} warning</span>}<span className="chip">{active.length} active</span></div>} />;
   if (!m.has.any) return <>{head}<NoData onUpload={onUpload} /></>;
   const kinds = ['all', ...new Set(m.insights.map(i => i.kind))];
@@ -48,6 +53,9 @@ export function Insights({ go, onUpload }: { go: (v: View, a?: string) => void; 
               {i.metric && <div className="flex items-baseline gap-2"><span className="text-[12px] text-faint">{i.metric}</span><span className="text-[18px] font-semibold num">{i.value}</span></div>}
               {i.spark && i.spark.length > 1 && <Spark data={i.spark} w={120} h={30} color={i.severity === 'critical' ? 'var(--bad)' : i.severity === 'warning' ? 'var(--warn)' : 'var(--accent)'} />}
               <div className="flex-1" />
+              {acted.has(i.id) && <span className="chip chip-good">action started</span>}
+              <span className="text-[11.5px] text-faint hidden sm:inline">owner: {(settings.teams ?? []).find(t => t.areas.includes(areaOf(i)))?.team ?? areaOf(i)}</span>
+              <button className="btn btn-primary !h-8 text-[12.5px]" onClick={() => ap.open(i)} id={`act-${i.id}`}><Zap size={14} /> Take action</button>
               <button className="btn !h-8 text-[12.5px]" onClick={() => go(i.view as View, i.view === 'reports' ? (i.source === 'Invoices' ? 'finance' : i.source === 'Website analytics' ? 'website' : 'marketing') : i.view === 'analytics' ? (i.source === 'Customers' ? 'growth' : i.source === 'Revenue' ? 'forecast' : 'roi') : undefined)}>See the data <ArrowRight size={14} /></button>
             </div>
             <div className="ml-[50px] rounded-lg bg-sunken px-3 py-2 text-[13px]"><b className="font-semibold">Next step:</b> {i.action}</div>

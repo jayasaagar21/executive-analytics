@@ -8,6 +8,7 @@ import { parseFile, type ParseResult } from '../lib/parser';
 import { canUpload, FOLDERS } from '../lib/store';
 import { DOC_TYPES, type DocumentType } from '../lib/types';
 import { TEMPLATES } from '../lib/sample';
+import { saveFile } from '../lib/claude';
 
 interface Item { file: File; type: DocumentType | 'auto'; parsed?: ParseResult; error?: string; busy: boolean; folderId?: string }
 const MAX = 50 * 1024 * 1024;
@@ -45,7 +46,7 @@ export function UploadModal({ onClose }: { onClose: () => void }) {
     setSaving(false);
     if (n) { toast(`${n} file${n > 1 ? 's' : ''} added. Dashboards and the assistant are updated.`); onClose(); }
   };
-  const template = (t: DocumentType) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([TEMPLATES[t]], { type: 'text/csv' })); a.download = `template-${t}.csv`; a.click(); };
+  const template = (t: DocumentType) => saveFile(`template-${t}.csv`, TEMPLATES[t]);
 
   return <Modal title="Add data" onClose={onClose} width={640}>
     <div className="grid gap-4">

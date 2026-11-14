@@ -10,7 +10,7 @@ import { exportRows } from '../lib/parser';
 
 export function Documents({ onUpload }: { onUpload: () => void }) {
   const { docs, updateDoc, removeDoc, loadSample, removeSample } = useData();
-  const { user } = useAuth();
+  const { user, mode } = useAuth();
   const toast = useToast();
   const f = useFmt();
   const [folder, setFolder] = useState<string>('all');
@@ -27,7 +27,7 @@ export function Documents({ onUpload }: { onUpload: () => void }) {
   return <>
     <PageHead eyebrow="Documents" title="Your data" sub="Every chart, insight and assistant answer is computed from these files. Turn a file off to leave it out without deleting it."
       right={<div className="flex gap-2 flex-wrap">
-        {hasSample ? <button className="btn" disabled={busy} onClick={() => act(removeSample, 'Sample data removed.')}><Trash2 size={15} /> Remove sample</button> : <button className="btn" disabled={busy} onClick={() => act(loadSample, 'Sample workspace loaded.')}><FlaskConical size={15} /> Load sample</button>}
+        {user!.role === 'Executive' && mode !== 'local' ? null : hasSample ? <button className="btn" disabled={busy} onClick={() => act(removeSample, 'Sample data removed.')}><Trash2 size={15} /> Remove sample</button> : <button className="btn" disabled={busy} onClick={() => act(loadSample, 'Sample workspace loaded.')}><FlaskConical size={15} /> Load sample</button>}
         {user!.role !== 'Executive' && <button className="btn btn-primary" onClick={onUpload}><Upload size={15} /> Upload</button>}
       </div>} />
     <div className="grid lg:grid-cols-[230px_minmax(0,1fr)] gap-5 items-start">
@@ -37,7 +37,7 @@ export function Documents({ onUpload }: { onUpload: () => void }) {
           return <button key={fd.id} disabled={!ok} onClick={() => setFolder(fd.id)} title={ok ? '' : `Your role (${user!.role}) can't open this folder`}
             className={`flex items-center gap-2.5 h-9 rounded-lg text-[13px] ${fd.parentId ? 'pl-8 pr-2.5' : 'px-2.5'} ${folder === fd.id ? 'bg-accent-soft font-medium' : ok ? 'hover:bg-sunken' : 'opacity-45 cursor-not-allowed'}`}>
             {ok ? <FolderIcon size={15} style={{ color: fd.color ?? 'var(--faint)' }} /> : <Lock size={14} className="text-faint" />}<span className="flex-1 text-left truncate">{fd.name}</span>{ok && <span className="text-faint text-[12px]">{n}</span>}</button>; })}
-        <p className="text-[11.5px] text-faint px-2.5 pt-2 border-t border-line mt-1.5">{user!.role === 'Admin' ? 'Admins see every folder.' : user!.role === 'Executive' ? 'Executives can read every folder but not upload.' : 'Managers see Marketing and Website.'}</p>
+        <p className="text-[11.5px] text-faint px-2.5 pt-2 border-t border-line mt-1.5">{user!.role === 'Admin' ? 'Admins see every folder.' : user!.role === 'Executive' ? 'Executives can read every folder but not upload.' : 'Managers see Marketing and Website.'}{mode === 'team' ? ' Files are shared with everyone who can open this page.' : ''}</p>
       </aside>
 
       <section className="card !p-0 min-w-0 overflow-hidden">

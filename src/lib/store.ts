@@ -7,6 +7,7 @@
 import { supabase } from './supabase';
 import type { DocumentRecord, Folder, Profile, Role, Row, Settings } from './types';
 import { DEFAULT_SETTINGS } from './types';
+import type { DB } from './claude';
 
 export interface UserState { settings: Settings; dismissed: string[] }
 export interface Store {
@@ -23,10 +24,12 @@ export interface Store {
 
 export const FOLDERS: Folder[] = [
   { id: 'marketing', name: 'Marketing', parentId: null, allowedRoles: ['Executive', 'Admin', 'Manager'], color: 'var(--c1)' },
-  { id: 'marketing-online', name: 'Online campaigns', parentId: 'marketing', allowedRoles: ['Executive', 'Admin', 'Manager'] },
+  { id: 'marketing-online', name: 'Paid campaigns', parentId: 'marketing', allowedRoles: ['Executive', 'Admin', 'Manager'] },
+  { id: 'marketing-organic', name: 'Organic social', parentId: 'marketing', allowedRoles: ['Executive', 'Admin', 'Manager'] },
   { id: 'financial', name: 'Finance', parentId: null, allowedRoles: ['Executive', 'Admin'], color: 'var(--c2)' },
   { id: 'financial-invoices', name: 'Invoices', parentId: 'financial', allowedRoles: ['Executive', 'Admin'] },
   { id: 'website', name: 'Website', parentId: null, allowedRoles: ['Executive', 'Admin', 'Manager'], color: 'var(--c3)' },
+  { id: 'website-search', name: 'Search Console', parentId: 'website', allowedRoles: ['Executive', 'Admin', 'Manager'] },
   { id: 'customers', name: 'Customers', parentId: null, allowedRoles: ['Executive', 'Admin'], color: 'var(--c4)' },
 ];
 export const canView = (role: Role, folderId: string) => (FOLDERS.find(f => f.id === folderId)?.allowedRoles ?? ['Admin']).includes(role);
@@ -132,4 +135,107 @@ export class CloudStore implements Store {
     return (data ?? []).map(p => ({ id: p.id, email: p.email, fullName: p.full_name, role: p.role, department: p.department }));
   }
   async setRole(userId: string, role: Role) { const { error } = await this.sb.from('profiles').update({ role }).eq('id', userId); if (error) throw new Error(error.message.includes('row-level') ? 'Only Admins can change roles.' : error.message); }
+}
+
+/* ───────────── team (Claude artifact storage) ───────────── */
+
+/** Shared across the team; everything else in Settings is personal. */
+export const BUSINESS_KEYS = ['monthlyTarget', 'avgOrderValue', 'roiBenchmark', 'anomalyThreshold', 'currency', 'teams', 'actions'] as const;
+const CHUNK_BYTES = 180_000; // stay well under the 256 KiB document limit
+type IndexEntry = Omit<DocumentRecord, 'rows'> & { chunks: number };
+
+/**
+ * Layout:
+ *   uploads/<uid>                          index of that person's files (metadata only)
+ *   uploads/<uid>/files/<docId>/rows/<n>   row chunks
+ *   team/roles     { roles: { <uid>: Role } }      written by Editors/Owner only
+ *   team/settings  shared business rules            written by Editors/Owner only
+ *   data/users/<uid>/state/main            personal settings (private)
+ * Access rules (declared at publish): everyone reads uploads; each Contributor
+ * writes only uploads/<their id>; Editors/Owner can change anyone's.
+ */
+export class TeamStore implements Store {
+  kind = 'cloud' as const;
+  constructor(private db: DB, private userId: string, private isAdmin: boolean) {}
+  private idx(uid: string) { return this.db.doc(`uploads/${uid}`); }
+  private rows(uid: string, id: string) { return this.db.collection(`uploads/${uid}/files/${id}/rows`); }
+  private async readIndex(uid: string): Promise<IndexEntry[]> { const s = await this.idx(uid).get(); return s.exists ? ((s.data()?.files as IndexEntry[]) ?? []) : []; }
+  private writeIndex(uid: string, files: IndexEntry[]) { return this.idx(uid).set({ files, updatedAt: new Date().toISOString() }); }
+
+  async listDocuments() {
+    const owners = await this.db.collection('uploads').get();
+    const all: DocumentRecord[] = [];
+    await Promise.all(owners.docs.filter(d => d.exists).map(async o => {
+      const files = (o.data()?.files as IndexEntry[]) ?? [];
+      await Promise.all(files.map(async f => {
+        const chunks = await this.rows(o.id, f.id).get();
+        const rows = chunks.docs.filter(c => c.exists).sort((a, b) => a.id.localeCompare(b.id)).flatMap(c => (c.data()?.rows as Row[]) ?? []);
+        const { chunks: _n, ...meta } = f; void _n;
+        all.push({ ...meta, ownerId: o.id, rows });
+      }));
+    }));
+    return all.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+  }
+  async saveDocument(doc: DocumentRecord) {
+    const chunks: Row[][] = []; let cur: Row[] = [], size = 0;
+    for (const r of doc.rows) { const b = JSON.stringify(r).length + 1; if (size + b > CHUNK_BYTES && cur.length) { chunks.push(cur); cur = []; size = 0; } cur.push(r); size += b; }
+    if (cur.length) chunks.push(cur);
+    const col = this.rows(this.userId, doc.id);
+    try {
+      for (let i = 0; i < chunks.length; i++) await col.doc(String(i).padStart(4, '0')).set({ rows: chunks[i] });
+      const { rows: _r, ...meta } = doc; void _r;
+      const files = await this.readIndex(this.userId);
+      await this.writeIndex(this.userId, [{ ...meta, ownerId: this.userId, chunks: chunks.length }, ...files]);
+    } catch (e) { throw new Error(teamError(e, 'save the file')); }
+    return { ...doc, ownerId: this.userId };
+  }
+  private async findOwner(id: string) {
+    const owners = await this.db.collection('uploads').get();
+    for (const o of owners.docs) if (((o.data()?.files as IndexEntry[]) ?? []).some(f => f.id === id)) return o.id;
+    return null;
+  }
+  async updateDocument(id: string, patch: Partial<DocumentRecord>) {
+    const owner = await this.findOwner(id); if (!owner) return;
+    if (owner !== this.userId && !this.isAdmin) throw new Error('Only the person who uploaded this file, or an Admin, can change it.');
+    const files = await this.readIndex(owner);
+    try { await this.writeIndex(owner, files.map(f => (f.id === id ? { ...f, ...patch } : f))); } catch (e) { throw new Error(teamError(e, 'update the file')); }
+  }
+  async deleteDocument(id: string) {
+    const owner = await this.findOwner(id); if (!owner) return;
+    if (owner !== this.userId && !this.isAdmin) throw new Error('Only the person who uploaded this file, or an Admin, can delete it.');
+    try {
+      const files = await this.readIndex(owner);
+      await this.writeIndex(owner, files.filter(f => f.id !== id));
+      const chunks = await this.rows(owner, id).get();
+      for (const c of chunks.docs) await this.rows(owner, id).doc(c.id).delete();
+    } catch (e) { throw new Error(teamError(e, 'delete the file')); }
+  }
+  async loadUserState(): Promise<UserState> {
+    const [mine, team] = await Promise.all([this.db.doc(`data/users/${this.userId}/state/main`).get().catch(() => null), this.db.doc('team/settings').get().catch(() => null)]);
+    const personal = (mine?.exists ? mine.data() : undefined) as { settings?: Partial<Settings>; dismissed?: string[] } | undefined;
+    const shared = (team?.exists ? team.data() : {}) as Partial<Settings>;
+    return { settings: { ...DEFAULT_SETTINGS, ...(personal?.settings ?? {}), ...pick(shared) }, dismissed: personal?.dismissed ?? [] };
+  }
+  private lastShared = '';
+  async saveUserState(s: UserState) {
+    const personal = Object.fromEntries(Object.entries(s.settings).filter(([k]) => !(BUSINESS_KEYS as readonly string[]).includes(k)));
+    await this.db.doc(`data/users/${this.userId}/state/main`).set({ settings: personal, dismissed: s.dismissed }).catch(() => {});
+    const shared = JSON.stringify(pick(s.settings));
+    if (this.isAdmin && shared !== this.lastShared) { this.lastShared = shared; await this.db.doc('team/settings').set(JSON.parse(shared)).catch(() => {}); }
+  }
+  /** Calls back whenever anyone's upload index changes. */
+  watch(cb: () => void) {
+    let first = true;
+    return this.db.collection('uploads').onSnapshot(() => { if (first) { first = false; return; } cb(); }, () => {});
+  }
+  async getRoles(): Promise<Record<string, Role>> { const s = await this.db.doc('team/roles').get(); return (s.exists ? (s.data()?.roles as Record<string, Role>) : {}) ?? {}; }
+  async setRole(userId: string, role: Role) { const roles = await this.getRoles(); try { await this.db.doc('team/roles').set({ roles: { ...roles, [userId]: role } }); } catch (e) { throw new Error(teamError(e, 'change roles')); } }
+}
+const pick = (s: Partial<Settings>) => Object.fromEntries(BUSINESS_KEYS.filter(k => s[k] !== undefined).map(k => [k, s[k]])) as Partial<Settings>;
+function teamError(e: unknown, what: string) {
+  const code = (e as { code?: string })?.code;
+  if (code === 'invalid_argument') return `You don't have permission to ${what}. Ask the page owner to share it with you as a Contributor or Editor.`;
+  if (code === 'quota_exceeded') return `The team workspace is full, so I couldn't ${what}. Delete older files and try again.`;
+  if (code === 'resource_exhausted') return `Too many changes at once. Wait a few seconds and try again.`;
+  return `Couldn't ${what}. ${(e as { message?: string })?.message ?? ''}`.trim();
 }

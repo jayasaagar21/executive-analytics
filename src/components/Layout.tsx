@@ -1,15 +1,19 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { LayoutDashboard, FileBarChart2, LineChart as LineIcon, Lightbulb, FolderOpen, MessageSquareText, Settings as Cog, Search, LogOut, Menu, X, Upload, Database, CornerDownLeft } from 'lucide-react';
+import { LayoutDashboard, FileBarChart2, LineChart as LineIcon, Lightbulb, FolderOpen, MessageSquareText, Settings as Cog, Search, LogOut, Menu, X, Upload, Database, CornerDownLeft, Repeat2, Megaphone, Network, SlidersHorizontal, ListTodo } from 'lucide-react';
 import { useAuth } from '../state/auth';
 import { useData } from '../state/data';
 import { useFmt } from './ui';
 
 export const NAV = [
   { id: 'dashboard', label: 'Overview', icon: LayoutDashboard, hint: 'Where the business stands' },
+  { id: 'explore', label: 'Explore', icon: SlidersHorizontal, hint: 'Slice by hour, day, week, month; ask about any period' },
+  { id: 'campaign', label: 'Campaign report', icon: Megaphone, hint: 'Paid + organic + analytics, combined' },
   { id: 'reports', label: 'Reports', icon: FileBarChart2, hint: 'Each source in detail' },
   { id: 'analytics', label: 'Analytics', icon: LineIcon, hint: 'Growth, ROI, forecast' },
   { id: 'insights', label: 'Insights', icon: Lightbulb, hint: 'What needs a decision' },
+  { id: 'actions', label: 'Actions', icon: ListTodo, hint: 'Emails, meetings and follow-ups' },
   { id: 'documents', label: 'Documents', icon: FolderOpen, hint: 'Your uploaded data' },
+  { id: 'datamodel', label: 'Data model', icon: Network, hint: 'How your sources connect' },
   { id: 'assistant', label: 'Assistant', icon: MessageSquareText, hint: 'Ask your data' },
   { id: 'settings', label: 'Settings', icon: Cog, hint: 'Profile, targets, security' },
 ] as const;
@@ -18,11 +22,12 @@ export type View = typeof NAV[number]['id'];
 const RANGES: [7 | 30 | 90 | 365, string][] = [[7, '7D'], [30, '30D'], [90, '90D'], [365, '12M']];
 
 export function Layout({ view, go, onUpload, children }: { view: View; go: (v: View, anchor?: string) => void; onUpload: () => void; children: ReactNode }) {
-  const { user, signOut, mode } = useAuth();
-  const { settings, setSettings, model, docs } = useData();
+  const { user, signOut, mode, avatarUrl, switchRole, allowedRoles } = useAuth();
+  const { settings, setSettings, model, visibleDocs } = useData();
   const f = useFmt();
   const [open, setOpen] = useState(false);
   const [palette, setPalette] = useState(false);
+  const openActions = (settings.actions ?? []).filter(a => a.status !== 'done').length;
   const live = model.insights.filter(i => i.severity === 'critical' || i.severity === 'warning').length;
   useEffect(() => { const k = (e: KeyboardEvent) => { if ((e.key === 'k' && (e.metaKey || e.ctrlKey)) || (e.key === '/' && !/INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement).tagName))) { e.preventDefault(); setPalette(true); } }; addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
   const initials = (user?.fullName || 'U').split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase();
@@ -30,14 +35,15 @@ export function Layout({ view, go, onUpload, children }: { view: View; go: (v: V
   const rail = <nav className="flex flex-col h-full" aria-label="Main">
     <div className="flex items-center gap-2.5 px-4 h-16 shrink-0">
       <div className="w-8 h-8 rounded-lg bg-accent grid place-items-center text-accent-ink"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M4 20V11M10 20V5M16 20v-7M22 20H2" /></svg></div>
-      <div className="leading-tight"><p className="font-semibold text-nav-ink text-[14px]">Executive Analytics</p><p className="text-[11px] text-nav-muted">{mode === 'cloud' ? 'Workspace' : 'Demo workspace · this browser'}</p></div>
+      <div className="leading-tight"><p className="font-semibold text-nav-ink text-[14px]">Executive Analytics</p><p className="text-[11px] text-nav-muted">{mode === 'cloud' ? 'Workspace' : mode === 'team' ? 'Team workspace' : 'Demo workspace · this browser'}</p></div>
     </div>
     <div className="grid gap-0.5 px-2.5 mt-2">
       {NAV.map(n => { const I = n.icon; const on = view === n.id; return <a key={n.id} href={`#${n.id}`} onClick={e => { e.preventDefault(); go(n.id); setOpen(false); }} aria-current={on ? 'page' : undefined}
         className={`group flex items-center gap-3 h-10 px-3 rounded-lg text-[13.5px] transition-colors ${on ? 'bg-nav-active text-nav-ink' : 'text-nav-muted hover:text-nav-ink hover:bg-nav-active/60'}`}>
         <I size={17} strokeWidth={on ? 2.2 : 1.8} className={on ? 'text-accent' : ''} /><span className="flex-1">{n.label}</span>
         {n.id === 'insights' && live > 0 && <span className="text-[11px] font-semibold min-w-5 h-5 px-1.5 grid place-items-center rounded-full bg-bad text-white">{live}</span>}
-        {n.id === 'documents' && docs.length > 0 && <span className="text-[11px] text-nav-muted">{docs.length}</span>}
+        {n.id === 'actions' && openActions > 0 && <span className="text-[11px] font-semibold min-w-5 h-5 px-1.5 grid place-items-center rounded-full bg-accent text-accent-ink">{openActions}</span>}
+        {n.id === 'documents' && visibleDocs.length > 0 && <span className="text-[11px] text-nav-muted">{visibleDocs.length}</span>}
       </a>; })}
     </div>
     <div className="mt-auto p-3">
@@ -47,9 +53,10 @@ export function Layout({ view, go, onUpload, children }: { view: View; go: (v: V
         {model.sampleOnly && <span className="text-[11px] text-[color:var(--target)]">Sample data</span>}
       </div>
       <div className="flex items-center gap-2.5 mt-3 px-1">
-        <div className="w-8 h-8 rounded-full bg-accent-soft text-accent grid place-items-center text-[12px] font-semibold">{initials}</div>
+        {avatarUrl ? <img src={avatarUrl} alt="" className="w-8 h-8 rounded-full" /> : <div className="w-8 h-8 rounded-full bg-accent-soft text-accent grid place-items-center text-[12px] font-semibold">{initials}</div>}
         <div className="flex-1 min-w-0 leading-tight"><p className="text-nav-ink text-[13px] truncate">{user?.fullName}</p><p className="text-nav-muted text-[11px]">{user?.role}</p></div>
-        <button onClick={signOut} className="text-nav-muted hover:text-nav-ink p-1.5" aria-label="Sign out" title="Sign out"><LogOut size={16} /></button>
+        {mode !== 'team' && allowedRoles.length > 1 && <button onClick={switchRole} className="text-nav-muted hover:text-nav-ink p-1.5" aria-label="Switch role" title="Switch role"><Repeat2 size={16} /></button>}
+        {mode !== 'team' && <button onClick={signOut} className="text-nav-muted hover:text-nav-ink p-1.5" aria-label="Sign out" title="Sign out"><LogOut size={16} /></button>}
       </div>
     </div>
   </nav>;

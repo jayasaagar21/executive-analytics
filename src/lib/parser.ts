@@ -1,9 +1,11 @@
 import * as XLSX from 'xlsx';
 import type { DocumentMeta, DocumentType, Row } from './types';
+import { saveFile } from './claude';
 
 /** Header aliases per document type. The first alias that matches a column wins. */
 const MAPPINGS: Record<DocumentType, Record<string, string[]>> = {
   'marketing-online': {
+    hour: ['hour', 'hour of day'],
     campaign: ['campaign name', 'campaign', 'ad name', 'name'],
     platform: ['platform', 'channel', 'source', 'network'],
     date: ['date', 'day', 'period', 'week'],
@@ -16,6 +18,26 @@ const MAPPINGS: Record<DocumentType, Record<string, string[]>> = {
     cpa: ['cpa', 'cost per acquisition', 'cost per result'],
     roi: ['roi', 'roas', 'return on ad spend'],
   },
+  'organic-social': {
+    date: ['date', 'publish time', 'published', 'post date', 'day'],
+    platform: ['platform', 'network', 'channel', 'account'],
+    postType: ['post type', 'format', 'media type', 'type'],
+    post: ['post', 'title', 'caption', 'message'],
+    impressions: ['impressions', 'views', 'impr'],
+    reach: ['reach', 'accounts reached', 'unique reach'],
+    engagements: ['engagements', 'interactions', 'total engagements', 'engagement'],
+    clicks: ['link clicks', 'clicks', 'url clicks'],
+    followers: ['followers gained', 'new followers', 'follows', 'followers'],
+  },
+  'search-console': {
+    date: ['date', 'day'],
+    query: ['query', 'top queries', 'search query', 'keyword'],
+    page: ['page', 'landing page', 'top pages', 'url'],
+    clicks: ['clicks'],
+    impressions: ['impressions'],
+    ctr: ['ctr', 'click through rate'],
+    position: ['position', 'average position', 'avg position', 'avg. position'],
+  },
   'financial-invoices': {
     invoiceNumber: ['invoice number', 'invoice #', 'invoice id', 'invoice', 'id'],
     client: ['client', 'client name', 'customer', 'company', 'account'],
@@ -26,6 +48,7 @@ const MAPPINGS: Record<DocumentType, Record<string, string[]>> = {
     status: ['status', 'payment status', 'state'],
   },
   'website-analytics': {
+    hour: ['hour', 'hour of day'],
     date: ['date', 'day', 'period'],
     page: ['page', 'page path', 'landing page', 'url'],
     source: ['source', 'traffic source', 'channel', 'medium'],
@@ -36,6 +59,7 @@ const MAPPINGS: Record<DocumentType, Record<string, string[]>> = {
     bounceRate: ['bounce rate', 'bounce %', 'bounce'],
     avgDuration: ['avg session duration', 'avg time', 'time on page', 'session duration', 'duration'],
     conversions: ['conversions', 'goal completions', 'signups', 'key events'],
+    campaign: ['session campaign', 'utm campaign', 'campaign name', 'campaign'],
   },
   'customer-data': {
     customerId: ['customer id', 'user id', 'client id', 'id'],
@@ -49,7 +73,7 @@ const MAPPINGS: Record<DocumentType, Record<string, string[]>> = {
   },
 };
 
-const NUMERIC = new Set(['impressions', 'clicks', 'spend', 'conversions', 'revenue', 'ctr', 'cpa', 'roi', 'amount', 'sessions', 'users', 'pageviews', 'bounceRate', 'avgDuration', 'totalSpent', 'orderCount']);
+export const NUMERIC = new Set(['reach', 'engagements', 'followers', 'position', 'impressions', 'clicks', 'spend', 'conversions', 'revenue', 'ctr', 'cpa', 'roi', 'amount', 'sessions', 'users', 'pageviews', 'bounceRate', 'avgDuration', 'totalSpent', 'orderCount']);
 const DATES = new Set(['date', 'issueDate', 'dueDate', 'paidDate', 'firstPurchase', 'lastPurchase']);
 
 const norm = (s: string) => s.toLowerCase().replace(/[_\-]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -104,6 +128,18 @@ function toDate(v: unknown): string | null {
   return isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
 }
 
+/** 14, "14", "14:00", "2 PM", "2026111214" (GA4 dateHour) → 0..23 */
+function toHour(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  if (v instanceof Date) return v.getHours();
+  if (typeof v === 'number') return v >= 0 && v < 24 ? Math.floor(v) : v > 2000000000 ? v % 100 : v < 1 ? Math.floor(v * 24) : null;
+  const s = String(v).trim().toLowerCase();
+  if (/^\d{10}$/.test(s)) return +s.slice(8);
+  const m = s.match(/^(\d{1,2})(?::\d{2})?\s*(am|pm)?/); if (!m) return null;
+  let h = +m[1]; if (m[2] === 'pm' && h < 12) h += 12; if (m[2] === 'am' && h === 12) h = 0;
+  return h >= 0 && h < 24 ? h : null;
+}
+
 const today = () => new Date().toISOString().slice(0, 10);
 const daysBetween = (a: string, b: string) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
 
@@ -126,6 +162,8 @@ function derive(r: Row, type: DocumentType, aov: number) {
     else r.status = r.dueDate && String(r.dueDate) < today() ? 'overdue' : 'pending';
     r.daysOutstanding = r.status !== 'paid' && r.dueDate ? Math.max(0, daysBetween(String(r.dueDate), today())) : 0;
   }
+  if (type === 'search-console' && n('ctr') !== null && (n('ctr') as number) <= 1) r.ctr = +((n('ctr') as number) * 100).toFixed(2);
+  if (type === 'organic-social' && !r.platform) r.platform = 'Other';
   if (type === 'website-analytics') {
     if (n('bounceRate') !== null && (n('bounceRate') as number) <= 1) r.bounceRate = +((n('bounceRate') as number) * 100).toFixed(1);
   }
@@ -146,7 +184,7 @@ export async function parseFile(file: File, forced: DocumentType | 'auto', aov =
   const type = forced === 'auto' ? detectType(headers) : forced;
   const map = mapColumns(headers, type);
   const required: Record<DocumentType, string[]> = {
-    'marketing-online': ['spend'], 'financial-invoices': ['amount'], 'website-analytics': ['sessions'], 'customer-data': ['totalSpent'],
+    'marketing-online': ['spend'], 'organic-social': ['engagements'], 'website-analytics': ['sessions'], 'search-console': ['position'], 'financial-invoices': ['amount'], 'customer-data': ['totalSpent'],
   };
   const missing = required[type].filter(k => map[k] === undefined);
   if (missing.length) throw new Error(`This doesn't look like a ${type.replace('-', ' ')} file: no column for ${missing.join(', ')}. Found: ${headers.filter(Boolean).slice(0, 8).join(', ')}.`);
@@ -156,9 +194,14 @@ export async function parseFile(file: File, forced: DocumentType | 'auto', aov =
     const r: Row = {};
     for (const [k, i] of Object.entries(map)) {
       const v = raw[i];
-      r[k] = NUMERIC.has(k) ? toNumber(v) : DATES.has(k) ? toDate(v) : v === null || v === undefined ? null : String(v).trim();
+      r[k] = k === 'hour' ? toHour(v) : NUMERIC.has(k) ? toNumber(v) : DATES.has(k) ? toDate(v) : v === null || v === undefined ? null : String(v).trim();
     }
-    if (/^(total|grand total|sum)$/i.test(String(r.campaign ?? r.client ?? r.name ?? r.page ?? ''))) continue; // skip footer totals
+    // a date column carrying a time ("2026-11-12 14:00") gives the hour when there is no hour column
+    if (map.hour === undefined && map.date !== undefined && typeof raw[map.date] === 'string' && /\d{1,2}:\d{2}/.test(raw[map.date] as string)) r.hour = toHour(String(raw[map.date]).match(/(\d{1,2}:\d{2}(\s*[ap]m)?)/i)![1]);
+    if (r.hour === null) delete r.hour;
+    // skip footer totals: "Total" / "Grand total" / "Sum" in the first filled cell or in the label column
+    const first = raw.find(c => c !== null && String(c).trim() !== '');
+    if ([first, r.campaign, r.client, r.name, r.page].some(v => typeof v === 'string' && /^(total|grand total|sum|totals)\b/i.test(v.trim()))) continue;
     rows.push(derive(r, type, aov));
   }
   if (!rows.length) throw new Error('No data rows found under the header row.');
@@ -178,7 +221,8 @@ export function exportRows(rows: Row[], fileName: string) {
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Data');
-  XLSX.writeFile(wb, fileName.replace(/\.(xlsx|xls|csv)$/i, '') + '.xlsx');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+  return saveFile(fileName.replace(/\.(xlsx|xls|csv)$/i, '') + '.xlsx', new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
 }
 
 export function rowsToCsv(rows: Row[]) {

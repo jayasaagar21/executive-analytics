@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { CloudStore, LocalStore, canView, type Store } from '../lib/store';
+import { CloudStore, LocalStore, TeamStore, canView, canUpload, type Store } from '../lib/store';
 import { buildModel, type Model } from '../lib/analytics';
 import { parseFile, type ParseResult } from '../lib/parser';
 import { sampleFiles } from '../lib/sample';
@@ -29,12 +29,12 @@ interface DataCtx {
 const Ctx = createContext<DataCtx | null>(null);
 export const useData = () => { const c = useContext(Ctx); if (!c) throw new Error('DataProvider missing'); return c; };
 
-const FOLDER_FOR: Record<DocumentType, string> = { 'marketing-online': 'marketing-online', 'financial-invoices': 'financial-invoices', 'website-analytics': 'website', 'customer-data': 'customers' };
+const FOLDER_FOR: Record<DocumentType, string> = { 'marketing-online': 'marketing-online', 'organic-social': 'marketing-organic', 'website-analytics': 'website', 'search-console': 'website-search', 'financial-invoices': 'financial-invoices', 'customer-data': 'customers' };
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = (Math.random() * 16) | 0; return (c === 'x' ? r : (r & 3) | 8).toString(16); }));
 
 export function DataProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
-  const store = useMemo<Store>(() => (supabase ? new CloudStore(user!.id) : new LocalStore(user!.id)), [user!.id]);
+  const { user, mode, teamDb, platformAdmin } = useAuth();
+  const store = useMemo<Store>(() => (supabase ? new CloudStore(user!.id) : mode === 'team' && teamDb ? new TeamStore(teamDb, user!.id, platformAdmin) : new LocalStore(user!.id)), [user!.id, mode, teamDb, platformAdmin]);
   const [docs, setDocs] = useState<DocumentRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -51,6 +51,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
     finally { setLoading(false); ready.current = true; }
   }, [store]);
   useEffect(() => { reload(); }, [reload]);
+
+  // team mode: pick up teammates' uploads and deletions live
+  useEffect(() => {
+    if (!(store instanceof TeamStore)) return;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const off = store.watch(() => { clearTimeout(t); t = setTimeout(() => store.listDocuments().then(setDocs).catch(() => {}), 800); });
+    return () => { clearTimeout(t); off(); };
+  }, [store]);
 
   // persist settings and dismissed insights (debounced)
   useEffect(() => {
@@ -89,9 +97,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
     async removeDoc(id) { await store.deleteDocument(id); setDocs(d => d.filter(x => x.id !== id)); },
     async loadSample() {
       const existing = new Set(docs.filter(d => d.sample).map(d => d.fileName));
-      for (const s of sampleFiles()) if (!existing.has(s.file.name) && canView(user!.role, s.folder)) await api.addFromFile(s.file, { type: s.type, folderId: s.folder, includeInDashboard: true, includeInAssistant: true, sample: true });
+      for (const s of sampleFiles()) if (!existing.has(s.file.name) && (mode === 'local' ? canView(user!.role, s.folder) : canUpload(user!.role, s.folder))) await api.addFromFile(s.file, { type: s.type, folderId: s.folder, includeInDashboard: true, includeInAssistant: true, sample: true });
     },
-    async removeSample() { for (const d of docs.filter(x => x.sample)) { await store.deleteDocument(d.id); } setDocs(d => d.filter(x => !x.sample)); },
+    async removeSample() { const mine = docs.filter(x => x.sample && (user!.role === 'Admin' || x.ownerId === user!.id)); for (const d of mine) { await store.deleteDocument(d.id); } const gone = new Set(mine.map(d => d.id)); setDocs(d => d.filter(x => !gone.has(x.id))); },
     reload,
   };
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;

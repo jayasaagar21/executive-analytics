@@ -1,4 +1,7 @@
 import type { DocumentRecord, Row, Settings } from './types';
+import { buildDataModel, type DataModel } from './relations';
+import { buildCampaignReport, type CampaignReport } from './campaign';
+import { dailyDocs } from './time';
 
 /* ─────────────── helpers ─────────────── */
 export function money(n: number, cur: Settings['currency']) {
@@ -36,6 +39,8 @@ export interface Model {
   funnel: { stage: string; value: number; rate: number }[];
   insights: Insight[];
   headline: string;
+  data: DataModel;
+  campaign: CampaignReport | null;
 }
 
 function dateOf(r: Row, k: string) { const v = str(r[k]); return v.length >= 10 ? v.slice(0, 10) : ''; }
@@ -133,7 +138,7 @@ function linreg(ys: number[]) {
 
 /* ─────────────── build ─────────────── */
 export function buildModel(docs: DocumentRecord[], s: Settings): Model {
-  const use = docs.filter(d => d.status === 'processed' && d.includeInDashboard);
+  const use = dailyDocs(docs.filter(d => d.status === 'processed' && d.includeInDashboard));
   const rowsOf = (t: DocumentRecord['documentType']) => use.filter(d => d.documentType === t).flatMap(d => d.rows);
   const mk = rowsOf('marketing-online'), web = rowsOf('website-analytics'), fin = rowsOf('financial-invoices'), cus = rowsOf('customer-data');
   const allDates = [...mk.map(r => dateOf(r, 'date')), ...web.map(r => dateOf(r, 'date')), ...fin.map(r => dateOf(r, 'issueDate')), ...cus.map(r => dateOf(r, 'lastPurchase'))].filter(Boolean).sort();
@@ -186,9 +191,12 @@ export function buildModel(docs: DocumentRecord[], s: Settings): Model {
   if (marketing) { pushF('Impressions', marketing.t.impressions); pushF('Clicks', marketing.t.clicks); pushF('Conversions', marketing.t.conversions); }
   else if (webm) { pushF('Sessions', webm.t.sessions); pushF('Engaged sessions', Math.round(webm.t.sessions * (1 - webm.t.bounce / 100))); pushF('Conversions', webm.t.conversions); }
 
-  const insights = buildInsights({ marketing, web: webm, finance, customers, forecast, revenueMonthly, s });
+  const data = buildDataModel(use, from, asOf, asOf);
+  const campaign = buildCampaignReport(use, from, prevFrom, asOf, s, data);
+  const order = { critical: 0, warning: 1, info: 2, success: 3 };
+  const insights = [...buildInsights({ marketing, web: webm, finance, customers, forecast, revenueMonthly, s }), ...combinedInsights(data, webm, s), ...campaignInsights(campaign)].sort((a, b) => order[a.severity] - order[b.severity]);
   const sampleOnly = use.length > 0 && use.every(d => d.sample);
-  const model: Model = { has, sampleOnly, asOf, from, prevFrom, rangeDays: s.range, sources: use.map(d => d.fileName), marketing, web: webm, finance, customers, revenueMonthly, revenueSource, revenueKpi, forecast, funnel, insights, headline: '' };
+  const model: Model = { has, sampleOnly, asOf, from, prevFrom, rangeDays: s.range, sources: use.map(d => d.fileName), marketing, web: webm, finance, customers, revenueMonthly, revenueSource, revenueKpi, forecast, funnel, insights, headline: '', data, campaign };
   model.headline = headline(model);
   return model;
 }
@@ -204,6 +212,45 @@ function headline(m: Model) {
   const crit = m.insights.filter(i => i.severity === 'critical' || i.severity === 'warning');
   if (crit.length) parts.push(`${crit.length} thing${crit.length > 1 ? 's need' : ' needs'} attention, starting with ${crit[0].title.charAt(0).toLowerCase() + crit[0].title.slice(1)}`);
   return parts.join('. ') + '.';
+}
+
+/* ─────────────── insights that need two sources joined ─────────────── */
+function combinedInsights(dm: DataModel, web: Model['web'], s: Settings): Insight[] {
+  const out: Insight[] = []; const $ = (n: number) => money(n, s.currency); const f0 = (n: number) => Math.round(n).toLocaleString('en-US');
+  for (const c of (dm.customers360 ?? []).filter(x => x.flag !== 'ok').slice(0, 2)) out.push(c.flag === 'churned-owes'
+    ? { id: 'x-churned-owes-' + c.client, kind: 'risk', severity: 'critical', source: 'Invoices × CRM', view: 'datamodel', metric: 'Overdue', value: $(c.overdue),
+        title: `${c.crmName} is marked ${c.status.toLowerCase()} in the CRM but still owes ${$(c.overdue)}`,
+        body: `Invoices to “${c.client}” match CRM account “${c.crmName}” (${c.segment}). The oldest unpaid invoice is ${c.oldestLate} days late; the last order was ${c.lastOrder}.`,
+        action: 'Send it to collections before the account is closed out.' }
+    : { id: 'x-at-risk-' + c.client, kind: 'risk', severity: 'warning', source: 'Invoices × CRM', view: 'datamodel', metric: 'Overdue', value: $(c.overdue),
+        title: `${c.client} owes ${$(c.overdue)} and hasn't ordered in ${c.daysSinceOrder} days`,
+        body: `${c.segment} account, still “${c.status}” in the CRM. Unpaid invoices up to ${c.oldestLate} days late and no new order since ${c.lastOrder}: a churn risk hiding behind an open balance.`,
+        action: 'Have the account owner call this week: collect, and find out why orders stopped.' });
+  const sus = dm.campaigns?.filter(c => c.clicks > 0 && c.tagged < 0.5).sort((a, b) => a.tagged - b.tagged)[0];
+  if (sus) out.push({ id: 'x-untagged-' + sus.campaign, kind: 'anomaly', severity: 'warning', source: 'Paid media × Website', view: 'datamodel', metric: 'Clicks that arrive tagged', value: (sus.tagged * 100).toFixed(0) + '%',
+    title: `Only ${(sus.tagged * 100).toFixed(0)}% of ${sus.campaign} clicks reach the site tagged`,
+    body: `${f0(sus.clicks)} ad clicks, but just ${f0(sus.sessions)} sessions carry the campaign tag${dm.untagged ? `; ${f0(dm.untagged.sessions)} ${dm.untagged.source} sessions arrive as “(not set)”` : ''}. Every other campaign lands above ${Math.floor(Math.min(...(dm.campaigns ?? []).filter(c => c !== sus).map(c => c.tagged)) * 100)}%, so its site results are under-counted.`,
+    action: `Fix the UTM campaign tag on the ${sus.platform} ads, then re-check this rate.` });
+  const drop = web?.anomalies.find(a => a.change < 0);
+  if (dm.spendTrafficR !== null && dm.spendTrafficR > 0.6 && drop) out.push({ id: 'x-spend-traffic', kind: 'performance', severity: 'info', source: 'Paid media × Website', view: 'datamodel', metric: 'Spend ↔ paid sessions', value: 'r = ' + dm.spendTrafficR.toFixed(2),
+    title: `Paid traffic follows ad spend; the ${drop.source} drop doesn't`,
+    body: `Day by day, paid sessions move with spend (correlation ${dm.spendTrafficR.toFixed(2)}), and spend held steady in the last 5 days. The ${drop.source} fall is not a budget effect.`,
+    action: `Look at search rankings, recent site changes and tracking for ${drop.source}.` });
+  return out;
+}
+
+function campaignInsights(c: CampaignReport | null): Insight[] {
+  if (!c) return [];
+  const out: Insight[] = [];
+  const why = c.wrong.find(f => f.kind === 'Explained');
+  if (why) out.push({ id: 'c-why-organic', kind: 'anomaly', severity: 'warning', source: 'GA4 × Search Console', view: 'campaign', metric: 'Avg position', value: why.metric?.replace('pos ', '') ?? '', title: why.title.replace(/^Why: /, 'Organic drop explained: '), body: why.detail, action: c.actions.find(a => a.startsWith('Check what changed')) ?? 'Check recent site changes on the affected pages.' });
+  const claim = c.wrong.find(f => f.kind === 'Tracking gap' && f.title.startsWith('Ad platforms'));
+  if (claim) out.push({ id: 'c-overclaim', kind: 'risk', severity: 'info', source: 'Paid media × GA4', view: 'campaign', metric: 'Over-claim', value: claim.metric ?? '', title: claim.title, body: claim.detail, action: 'Compare channels on GA4 key events, not platform-reported conversions.' });
+  const org = c.well.find(f => f.kind === 'Correlation');
+  if (org) out.push({ id: 'c-organic-convert', kind: 'opportunity', severity: 'info', source: 'Organic social × GA4', view: 'campaign', metric: 'Conversion', value: org.metric ?? '', title: org.title, body: org.detail, action: c.actions.find(a => a.startsWith('Boost')) ?? 'Promote the best organic posts.' });
+  const fade = c.wrong.find(f => f.kind === 'Detractor' && f.sources.includes('Organic social'));
+  if (fade) out.push({ id: 'c-social-fade', kind: 'performance', severity: 'warning', source: 'Organic social', view: 'campaign', metric: 'Reach per post', value: fade.metric ?? '', title: fade.title, body: fade.detail, action: c.actions.find(a => a.startsWith('Cut')) ?? 'Shift effort to the platforms that still reach people.' });
+  return out;
 }
 
 /* ─────────────── insights ─────────────── */
@@ -276,6 +323,14 @@ export function digest(m: Model) {
       daysToPayByMonth: m.finance.dtp.slice(-6).map(d => ({ month: d.month, days: r(d.days) })), topClients: m.finance.clients.slice(0, 8).map(c => ({ client: c.name, invoiced: r(c.invoiced), overdue: r(c.overdue) })),
       overdueInvoices: m.finance.overdueList.slice(0, 10).map(o => ({ invoice: str(o.invoiceNumber), client: str(o.client), amount: num(o.amount), days: num(o.daysOutstanding) })) },
     customers: m.customers && { total: m.customers.total, active: m.customers.active, churnRatePct: r(m.customers.churnRate * 100), avgLifetimeValue: r(m.customers.ltv), segments: m.customers.segments.map(g => ({ segment: g.name, customers: g.count, churnPct: r(g.churnRate * 100), ltv: r(g.ltv) })) },
+    combined: { relationships: m.data.relations.map(r => ({ from: `${r.a.type}.${r.a.field}`, to: `${r.b.type}.${r.b.field}`, method: r.method, matched: `${r.matched}/${r.of}`, cardinality: r.cardinality })),
+      campaignJourney: m.data.campaigns?.map(c => ({ campaign: c.campaign, adClicks: r(c.clicks), taggedSessions: r(c.sessions), taggedPct: r(c.tagged * 100), keyEvents: r(c.keyEvents), revenue: r(c.revenue), revenuePerSession: +c.revPerSession.toFixed(2) })),
+      customer360: m.data.customers360?.map(c => ({ client: c.client, crmName: c.crmName, segment: c.segment, crmStatus: c.status, lastOrder: c.lastOrder, invoiced: r(c.invoiced), overdue: r(c.overdue), flag: c.flag })),
+      spendVsPaidSessionsCorrelation: m.data.spendTrafficR === null ? null : +m.data.spendTrafficR.toFixed(2) },
+    campaignReport: m.campaign && { summary: m.campaign.summary,
+      channels: m.campaign.channels.map(c => ({ channel: c.group, paid: c.paid, sessions: r(c.sessions), changePct: r(c.change * 100), keyEvents: r(c.keyEvents), convRatePct: +(c.convRate * 100).toFixed(2), spend: r(c.spend), revenue: r(c.revenue), roas: c.roas && +c.roas.toFixed(2), cpaPerKeyEvent: c.cpa && +c.cpa.toFixed(2) })),
+      blended: { spend: r(m.campaign.blended.spend), revenue: r(m.campaign.blended.revenue), roas: +m.campaign.blended.roas.toFixed(2), keyEvents: r(m.campaign.blended.keyEvents), platformConversions: r(m.campaign.blended.platformConversions), gaPaidKeyEvents: r(m.campaign.blended.gaPaidKeyEvents) },
+      wentWell: m.campaign.well.map(f => `${f.title}. ${f.detail}`), wentWrong: m.campaign.wrong.map(f => `${f.title}. ${f.detail}`), actions: m.campaign.actions },
     insights: m.insights.map(i => ({ severity: i.severity, title: i.title, detail: i.body, action: i.action })),
   };
 }
