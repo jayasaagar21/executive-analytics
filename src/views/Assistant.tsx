@@ -7,7 +7,8 @@ import { buildModel } from '../lib/analytics';
 import { ask, availableEngine, suggestions, type Engine } from '../lib/assistant';
 import { NoData } from './Dashboard';
 import { MicButton, SpeakToggle, useSpeakReplies } from '../components/Voice';
-import { speak } from '../lib/voice';
+import { brief, speak } from '../lib/voice';
+import { llmLabel } from '../lib/llm';
 import { useActionPanel, PENDING_Q } from '../components/ActionPanel';
 import { areaOf } from '../lib/actions';
 import type { Insight } from '../lib/analytics';
@@ -73,12 +74,12 @@ export function Assistant({ onUpload }: { onUpload: () => void }) {
     setMsgs(m => [...m, { role: 'user', content: q }, { role: 'assistant', content: '' }]);
     const put = (t: string) => setMsgs(m => [...m.slice(0, -1), { ...m[m.length - 1], content: t }]);
     const local = periodAnswer(q);
-    if (local) { setMsgs(m => [...m.slice(0, -1), { role: 'assistant', content: local, sources: model.sources, engine: 'built-in', q }]); if (speakOn) speak(local); setBusy(false); return; }
-    try { const a = await ask(q, model, settings, history, put); setMsgs(m => [...m.slice(0, -1), { role: 'assistant', content: a.text, sources: a.sources, engine: a.engine, q }]); if (speakOn) speak(a.text); }
+    if (local) { setMsgs(m => [...m.slice(0, -1), { role: 'assistant', content: local, sources: model.sources, engine: 'built-in', q }]); if (speakOn) speak(brief(local)); setBusy(false); return; }
+    try { const a = await ask(q, model, settings, history, put); setMsgs(m => [...m.slice(0, -1), { role: 'assistant', content: a.text, sources: a.sources, engine: a.engine, q }]); if (speakOn) speak(brief(a.text)); }
     catch { put('Something went wrong answering that. Try again.'); }
     finally { setBusy(false); }
   };
-  const engineLabel = { cloud: 'Claude via your workspace', claude: 'Claude', 'built-in': 'Built-in answers' }[engine];
+  const engineLabel = { llm: llmLabel(), cloud: 'Workspace model', claude: 'Claude', 'built-in': 'Built-in answers' }[engine];
 
   if (!dash.has.any) return <><PageHead eyebrow="Assistant" title="Ask your data" /><NoData onUpload={onUpload} /></>;
   return <>
@@ -96,7 +97,7 @@ export function Assistant({ onUpload }: { onUpload: () => void }) {
           : <div key={i} className="max-w-[88%] grid gap-1.5">
             <div className="rounded-2xl rounded-bl-md bg-sunken px-4 py-3 text-[14px] leading-relaxed">{m.content ? <Markdown text={m.content} /> : <span className="typing" aria-label="Thinking"><i /><i /><i /></span>}</div>
             {m.q && related(m.q, model.insights).length > 0 && <div className="flex flex-wrap gap-1.5 items-center pl-1" aria-label="Suggested actions"><span className="text-[11.5px] text-faint">Suggested actions:</span>{related(m.q, model.insights).map(x => <button key={x.id} className="btn !h-7 text-[12px]" onClick={() => ap.open(x)}><Zap size={12} /> {x.title.length > 54 ? x.title.slice(0, 52) + '…' : x.title}</button>)}</div>}
-            {m.sources && m.sources.length > 0 && <p className="text-[11.5px] text-faint flex items-center gap-1.5 pl-1"><FileText size={12} /> {m.sources.length} source{m.sources.length > 1 ? 's' : ''}: {m.sources.slice(0, 3).join(', ')}{m.sources.length > 3 ? '…' : ''}{m.engine ? ` · ${m.engine === 'built-in' ? 'built-in' : 'Claude'}` : ''}</p>}
+            {m.sources && m.sources.length > 0 && <p className="text-[11.5px] text-faint flex items-center gap-1.5 pl-1"><FileText size={12} /> {m.sources.length} source{m.sources.length > 1 ? 's' : ''}: {m.sources.slice(0, 3).join(', ')}{m.sources.length > 3 ? '…' : ''}{m.engine ? ` · ${m.engine === 'built-in' ? 'computed, no AI' : m.engine === 'llm' ? 'phrased by your AI model' : 'AI'}` : ''}</p>}
           </div>)}
         <div ref={end} />
       </div>

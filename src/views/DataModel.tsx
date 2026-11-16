@@ -1,6 +1,7 @@
 import { CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { Network, Download, Plug, ScanSearch, Shuffle, Link2, Sigma, BarChart3, Lightbulb, MessageSquareText, Users, ArrowRight } from 'lucide-react';
 import { Empty, Panel, PageHead, ax, tip, useFmt } from '../components/ui';
+import { DataChecks } from '../components/DataChecks';
 import { useData } from '../state/data';
 import { NoData, SampleBanner } from './Dashboard';
 import type { View } from '../components/Layout';
@@ -59,6 +60,7 @@ export function DataModel({ go, onUpload }: { go: (v: View, a?: string) => void;
       </button>; })}
     </section>
 
+    <DataChecks />
     <Panel title={<span className="flex items-center gap-2"><Network size={16} /> Model view</span>} sub="Tables are your uploads; lines are relationships found in the data, labelled with how they matched. Dashed: the shared calendar every dated source joins on." id="erd">
       <div className="scroll-x"><svg viewBox={`0 0 1110 ${maxY}`} className="w-full min-w-[900px]" role="img" aria-label="Relationship diagram">
         {dm.calendar && <g>

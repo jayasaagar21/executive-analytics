@@ -1,21 +1,22 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { VoiceDock } from './Voice';
 import { LayoutDashboard, FileBarChart2, LineChart as LineIcon, Lightbulb, FolderOpen, MessageSquareText, Settings as Cog, Search, LogOut, Menu, X, Upload, Database, CornerDownLeft, Repeat2, Megaphone, Network, SlidersHorizontal, ListTodo } from 'lucide-react';
 import { useAuth } from '../state/auth';
 import { useData } from '../state/data';
 import { useFmt } from './ui';
 
 export const NAV = [
-  { id: 'dashboard', label: 'Overview', icon: LayoutDashboard, hint: 'Where the business stands' },
-  { id: 'explore', label: 'Explore', icon: SlidersHorizontal, hint: 'Slice by hour, day, week, month; ask about any period' },
-  { id: 'campaign', label: 'Campaign report', icon: Megaphone, hint: 'Paid + organic + analytics, combined' },
-  { id: 'reports', label: 'Reports', icon: FileBarChart2, hint: 'Each source in detail' },
-  { id: 'analytics', label: 'Analytics', icon: LineIcon, hint: 'Growth, ROI, forecast' },
-  { id: 'insights', label: 'Insights', icon: Lightbulb, hint: 'What needs a decision' },
-  { id: 'actions', label: 'Actions', icon: ListTodo, hint: 'Emails, meetings and follow-ups' },
-  { id: 'documents', label: 'Documents', icon: FolderOpen, hint: 'Your uploaded data' },
-  { id: 'datamodel', label: 'Data model', icon: Network, hint: 'How your sources connect' },
-  { id: 'assistant', label: 'Assistant', icon: MessageSquareText, hint: 'Ask your data' },
-  { id: 'settings', label: 'Settings', icon: Cog, hint: 'Profile, targets, security' },
+  { id: 'dashboard', label: 'Overview', icon: LayoutDashboard, hint: 'Where the business stands', group: '' },
+  { id: 'reports', label: 'Reports', icon: FileBarChart2, hint: 'Step 1 · every source in full detail', group: '1 · Reporting' },
+  { id: 'campaign', label: 'Campaign report', icon: Megaphone, hint: 'Step 1 · paid + organic + analytics, combined', group: '1 · Reporting' },
+  { id: 'explore', label: 'Explore', icon: SlidersHorizontal, hint: 'Step 2 · slice by hour, day, week, month', group: '2 · Analytics' },
+  { id: 'analytics', label: 'Analytics', icon: LineIcon, hint: 'Step 2 · growth, ROI, forecast', group: '2 · Analytics' },
+  { id: 'insights', label: 'Insights', icon: Lightbulb, hint: 'Step 3 · what to do now', group: '3 · Insights' },
+  { id: 'actions', label: 'Actions', icon: ListTodo, hint: 'Step 3 · messages, meetings and follow-ups', group: '3 · Insights' },
+  { id: 'assistant', label: 'Assistant', icon: MessageSquareText, hint: 'Ask your data', group: 'Ask' },
+  { id: 'documents', label: 'Documents', icon: FolderOpen, hint: 'Your uploaded data', group: 'Data' },
+  { id: 'datamodel', label: 'Data model', icon: Network, hint: 'How sources connect, and the data checks', group: 'Data' },
+  { id: 'settings', label: 'Settings', icon: Cog, hint: 'Targets, AI model, voice, teams', group: 'Data' },
 ] as const;
 export type View = typeof NAV[number]['id'];
 
@@ -32,19 +33,19 @@ export function Layout({ view, go, onUpload, children }: { view: View; go: (v: V
   useEffect(() => { const k = (e: KeyboardEvent) => { if ((e.key === 'k' && (e.metaKey || e.ctrlKey)) || (e.key === '/' && !/INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement).tagName))) { e.preventDefault(); setPalette(true); } }; addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
   const initials = (user?.fullName || 'U').split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase();
 
-  const rail = <nav className="flex flex-col h-full" aria-label="Main">
+  const rail = <nav className="flex flex-col h-full overflow-y-auto" aria-label="Main">
     <div className="flex items-center gap-2.5 px-4 h-16 shrink-0">
       <div className="w-8 h-8 rounded-lg bg-accent grid place-items-center text-accent-ink"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M4 20V11M10 20V5M16 20v-7M22 20H2" /></svg></div>
       <div className="leading-tight"><p className="font-semibold text-nav-ink text-[14px]">Executive Analytics</p><p className="text-[11px] text-nav-muted">{mode === 'cloud' ? 'Workspace' : mode === 'team' ? 'Team workspace' : 'Demo workspace · this browser'}</p></div>
     </div>
     <div className="grid gap-0.5 px-2.5 mt-2">
-      {NAV.map(n => { const I = n.icon; const on = view === n.id; return <a key={n.id} href={`#${n.id}`} onClick={e => { e.preventDefault(); go(n.id); setOpen(false); }} aria-current={on ? 'page' : undefined}
+      {NAV.map((n, ni) => { const I = n.icon; const on = view === n.id; return <Fragment key={n.id}>{n.group && n.group !== NAV[ni - 1]?.group && <p className="px-3 pt-3 pb-1 text-[10.5px] font-semibold uppercase tracking-[.1em] text-nav-muted/70">{n.group}</p>}<a href={`#${n.id}`} onClick={e => { e.preventDefault(); go(n.id); setOpen(false); }} aria-current={on ? 'page' : undefined}
         className={`group flex items-center gap-3 h-10 px-3 rounded-lg text-[13.5px] transition-colors ${on ? 'bg-nav-active text-nav-ink' : 'text-nav-muted hover:text-nav-ink hover:bg-nav-active/60'}`}>
         <I size={17} strokeWidth={on ? 2.2 : 1.8} className={on ? 'text-accent' : ''} /><span className="flex-1">{n.label}</span>
         {n.id === 'insights' && live > 0 && <span className="text-[11px] font-semibold min-w-5 h-5 px-1.5 grid place-items-center rounded-full bg-bad text-white">{live}</span>}
         {n.id === 'actions' && openActions > 0 && <span className="text-[11px] font-semibold min-w-5 h-5 px-1.5 grid place-items-center rounded-full bg-accent text-accent-ink">{openActions}</span>}
         {n.id === 'documents' && visibleDocs.length > 0 && <span className="text-[11px] text-nav-muted">{visibleDocs.length}</span>}
-      </a>; })}
+      </a></Fragment>; })}
     </div>
     <div className="mt-auto p-3">
       <div className="rounded-xl bg-nav-active p-3 grid gap-1 text-[12px]">
@@ -74,6 +75,7 @@ export function Layout({ view, go, onUpload, children }: { view: View; go: (v: V
           <div className="ml-auto flex items-center gap-2">
             <div className="seg hidden sm:inline-flex" role="group" aria-label="Period">{RANGES.map(([v, l]) => <button key={v} aria-pressed={settings.range === v} onClick={() => setSettings({ range: v })}>{l}</button>)}</div>
             <select className="sm:hidden input !h-9 !w-auto" aria-label="Period" value={settings.range} onChange={e => setSettings({ range: +e.target.value as 7 })}>{RANGES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
+            <VoiceDock go={go} onUpload={onUpload} />
             {user?.role !== 'Executive' && <button className="btn btn-primary" onClick={onUpload}><Upload size={15} /><span className="hidden md:inline">Upload</span></button>}
           </div>
         </div>

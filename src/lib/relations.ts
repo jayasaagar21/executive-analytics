@@ -55,13 +55,13 @@ function profile(type: DocumentType, docs: DocumentRecord[]): SourceProfile {
   const rows = docs.flatMap(d => d.rows);
   const keys = [...new Set(rows.slice(0, 200).flatMap(r => Object.keys(r)))].filter(k => !SKIP.has(k));
   const fields: FieldProfile[] = keys.map(k => {
-    const vals = rows.map(r => r[k]).filter(v => v !== null && v !== undefined && v !== '');
-    const kind: FieldProfile['kind'] = DATE_KEYS.has(k) ? 'date' : vals.every(v => typeof v === 'number') ? 'number' : 'text';
-    const set = new Set(vals.map(str));
-    return { key: k, kind, distinct: set.size, filled: vals.length, sample: [...set].slice(0, 3) };
+    let filled = 0, allNum = true; const set = new Set<string | number>();
+    for (const r of rows) { const v = r[k]; if (v === null || v === undefined || v === '') continue; filled++; if (typeof v !== 'number') allNum = false; set.add(v); }
+    const kind: FieldProfile['kind'] = DATE_KEYS.has(k) ? 'date' : allNum ? 'number' : 'text';
+    return { key: k, kind, distinct: set.size, filled, sample: [...set].slice(0, 3).map(str) };
   });
-  const dates = rows.map(r => str(r.date ?? r.issueDate ?? r.firstPurchase).slice(0, 10)).filter(d => /^\d{4}-\d\d-\d\d$/.test(d)).sort();
-  return { type, label: LABEL[type][0], table: LABEL[type][1], files: docs.map(d => d.fileName), rows: rows.length, fields, from: dates[0], to: dates[dates.length - 1] };
+  let lo = '', hi = ''; for (const r of rows) { const d = str(r.date ?? r.issueDate ?? r.firstPurchase).slice(0, 10); if (d.length !== 10) continue; if (!lo || d < lo) lo = d; if (d > hi) hi = d; }
+  return { type, label: LABEL[type][0], table: LABEL[type][1], files: docs.map(d => d.fileName), rows: rows.length, fields, from: lo || undefined, to: hi || undefined };
 }
 
 export function buildDataModel(docs: DocumentRecord[], from: string, to: string, asOf: string): DataModel {
@@ -70,13 +70,17 @@ export function buildDataModel(docs: DocumentRecord[], from: string, to: string,
   const sources = [...byType.entries()].map(([t, ds]) => profile(t, ds));
   const rowsOf = (t: DocumentType) => (byType.get(t) ?? []).flatMap(d => d.rows);
   const relations: Relation[] = [];
+  const rowCache = new Map<DocumentType, DocumentRecord['rows']>(); const setCache = new Map<string, string[]>();
+  const rowsOfC = (t: DocumentType) => { let r = rowCache.get(t); if (!r) rowCache.set(t, (r = rowsOf(t))); return r; };
+  const distinct = (t: DocumentType, f: string) => { const k = t + '.' + f; let v = setCache.get(k); if (!v) { const set = new Set<string>(); for (const r of rowsOfC(t)) { const x = str(r[f]); if (x) set.add(x); } setCache.set(k, (v = [...set])); } return v; };
 
   // 1 · value overlap between text columns of different sources
   for (let i = 0; i < sources.length; i++) for (let j = i + 1; j < sources.length; j++) {
     const A = sources[i], B = sources[j];
     let best: Relation | null = null;
     for (const fa of A.fields.filter(f => f.kind === 'text' && f.distinct >= 3)) for (const fb of B.fields.filter(f => f.kind === 'text' && f.distinct >= 3)) {
-      const va = [...new Set(rowsOf(A.type).map(r => str(r[fa.key])).filter(Boolean))], vb = [...new Set(rowsOf(B.type).map(r => str(r[fb.key])).filter(Boolean))];
+      if (fa.distinct > 20000 || fb.distinct > 20000) continue; // free text / ids at this scale are not join keys worth testing in the browser
+      const va = distinct(A.type, fa.key), vb = distinct(B.type, fb.key);
       const small = va.length <= vb.length ? va : vb, large = new Set(va.length <= vb.length ? vb : va);
       const exact = small.filter(v => large.has(v));
       const nl = new Map([...large].map(v => [normName(v), v]));
@@ -89,7 +93,7 @@ export function buildDataModel(docs: DocumentRecord[], from: string, to: string,
       const keyA = new Map(va.map(v => [normName(v), v])), keyB = new Map(vb.map(v => [normName(v), v]));
       const matchedKeys = new Set(hits.map(v => normName(v)));
       const countRows = (rows: { [k: string]: unknown }[], f: string) => { const c = new Map<string, number>(); for (const r of rows) { const k = normName(str(r[f])); if (matchedKeys.has(k)) c.set(k, (c.get(k) ?? 0) + 1); } return c; };
-      const oneA = [...countRows(rowsOf(A.type), fa.key).values()].every(n => n === 1), oneB = [...countRows(rowsOf(B.type), fb.key).values()].every(n => n === 1);
+      const oneA = [...countRows(rowsOfC(A.type), fa.key).values()].every(n => n === 1), oneB = [...countRows(rowsOfC(B.type), fb.key).values()].every(n => n === 1);
       const card: Relation['cardinality'] = oneA && oneB ? 'one-to-one' : oneB ? 'many-to-one' : oneA ? 'one-to-many' : 'many-to-many';
       const bothDated = A.fields.some(f => f.key === 'date') && B.fields.some(f => f.key === 'date');
       const examples = [...matchedKeys].slice(0, 3).map(k => [keyA.get(k) ?? k, keyB.get(k) ?? k] as [string, string]);

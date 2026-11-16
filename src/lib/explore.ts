@@ -40,8 +40,9 @@ export function buildFacts(docs: DocumentRecord[]): Facts {
     else if (d.documentType === 'marketing-online') push(r, d.documentType, { date, hour, group: platformGroup(str(r.platform)), campaign: str(r.campaign), sessions: 0, keyEvents: 0, spend: num(r.spend), clicks: num(r.clicks), revenue: num(r.revenue), engagements: 0 });
     else if (d.documentType === 'organic-social') daily.push({ date, hour: null, group: 'Organic Social', campaign: '', sessions: 0, keyEvents: 0, spend: 0, clicks: 0, revenue: 0, engagements: num(r.engagements) });
   }
-  const dates = daily.map(f => f.date).sort(), hd = hourly.map(f => f.date).sort();
-  return { daily, hourly, from: dates[0] ?? '', to: dates[dates.length - 1] ?? '', hourFrom: hd[0] ?? null, hourTo: hd[hd.length - 1] ?? null,
+  const span = (xs: Fact[]) => { let lo = '', hi = ''; for (const f of xs) { if (!lo || f.date < lo) lo = f.date; if (f.date > hi) hi = f.date; } return [lo, hi]; };
+  const dates = span(daily), hd = span(hourly);
+  return { daily, hourly, from: dates[0], to: dates[1], hourFrom: hd[0] || null, hourTo: hd[1] || null,
     campaigns: [...new Set(daily.filter(f => f.spend > 0 && f.campaign).map(f => f.campaign))].sort(), groups: GROUPS.filter(g => daily.some(f => f.group === g)) };
 }
 
@@ -68,11 +69,16 @@ export function aggregate(F: Facts, v: ExploreView) {
     for (const s of series) { const t = row?.get(s); o[s] = t ? +metricOf(finish(t), v.metric).toFixed(4) : 0; if (t) { const a = all; a.sessions += t.sessions; a.keyEvents += t.keyEvents; a.spend += t.spend; a.clicks += t.clicks; a.revenue += t.revenue; a.engagements += t.engagements; all = a; } }
     o.total = +metricOf(finish(all), v.metric).toFixed(4); return o; });
   const byGroup = GROUPS.map(g => { const c = cur.filter(f => f.group === g), p = prev.filter(f => f.group === g); return { group: g, paid: PAID.includes(g), cur: tot(c), prev: tot(p), rows: c.length }; }).filter(x => x.rows > 0);
-  const camps = [...new Set(cur.filter(f => f.campaign).map(f => f.campaign))].map(c => { const xs = cur.filter(f => f.campaign === c), ps = prev.filter(f => f.campaign === c); return { campaign: c, group: xs.find(f => f.spend > 0)?.group ?? xs[0].group, cur: tot(xs), prev: tot(ps) }; }).sort((a, b) => b.cur.spend - a.cur.spend);
+  const cg = new Map<string, Fact[]>(), pg = new Map<string, Fact[]>();
+  for (const f of cur) if (f.campaign) { const a = cg.get(f.campaign); if (a) a.push(f); else cg.set(f.campaign, [f]); }
+  for (const f of prev) if (f.campaign) { const a = pg.get(f.campaign); if (a) a.push(f); else pg.set(f.campaign, [f]); }
+  const camps = [...cg.entries()].map(([c, xs]) => ({ campaign: c, group: xs.find(f => f.spend > 0)?.group ?? xs[0].group, cur: tot(xs), prev: tot(pg.get(c) ?? []) })).sort((a, b) => b.cur.spend - a.cur.spend);
   // weekday × hour heat (hourly data only)
   let heat: number[][] | null = null;
   if (F.hourly.length) { heat = Array.from({ length: 7 }, () => Array(24).fill(0)); const src = F.hourly.filter(match); for (const f of src) { const dow = (new Date(f.date + 'T00:00:00Z').getUTCDay() + 6) % 7; heat[dow][f.hour ?? 0] += v.metric === 'spend' ? f.spend : v.metric === 'revenue' ? f.revenue : v.metric === 'sessions' ? f.sessions : f.keyEvents; } }
-  return { buckets, series, totals: tot(cur), prev: tot(prev), prevFrom: pFrom, prevTo: pTo, byGroup, camps, heat, span };
+  // a comparison is only shown when the data reaches back to the start of the previous period
+  const prevOk = !!F.from && (v.grain === 'hour' ? (F.hourFrom ?? '9') : F.from) <= pFrom;
+  return { buckets, series, totals: tot(cur), prev: tot(prevOk ? prev : []), prevOk, prevFrom: pFrom, prevTo: pTo, byGroup: prevOk ? byGroup : byGroup.map(g => ({ ...g, prev: tot([]) })), camps, heat, span };
 }
 export type Agg = ReturnType<typeof aggregate>;
 
@@ -140,11 +146,11 @@ export function parseAsk(text: string, ctx: { asOf: string; from: string; hourFr
 
 /* ─────────────── narrative for the selected period ─────────────── */
 export function narrate(v: ExploreView, a: Agg, fmt: { money: (n: number) => string; n: (n: number) => string }, hints: { lastDays: string; text: string }[] = []) {
-  const ch = (c: number, p: number) => (p ? `${c >= p ? '+' : '−'}${Math.abs((c / p - 1) * 100).toFixed(0)}%` : 'new');
+  const ch = (c: number, p: number) => (p ? `${c >= p ? '+' : '−'}${Math.abs((c / p - 1) * 100).toFixed(0)}%` : a.prevOk ? 'new' : 'no earlier data to compare');
   const period = v.from === v.to ? fmtDay(v.from) : `${fmtDay(v.from)} – ${fmtDay(v.to)}`;
   const t = a.totals, p = a.prev, out: string[] = [];
   const scope = [v.groups.length ? v.groups.join(' + ') : '', v.campaign ?? ''].filter(Boolean).join(' · ');
-  out.push(`**${period}${scope ? ` · ${scope}` : ''}**: ${t.sessions ? `${fmt.n(t.sessions)} sessions (${ch(t.sessions, p.sessions)} vs the previous ${a.span} day${a.span > 1 ? 's' : ''}) and ${fmt.n(t.keyEvents)} key events (${(t.convRate * 100).toFixed(2)}% conversion)` : 'no site sessions in this selection'}${t.spend ? `; ${fmt.money(t.spend)} ad spend returned ${fmt.money(t.revenue)} (${t.roas.toFixed(2)}× ROAS, ${ch(t.roas, p.roas)})` : ''}.`);
+  out.push(`**${period}${scope ? ` · ${scope}` : ''}**: ${t.sessions ? `${fmt.n(t.sessions)} sessions (${p.sessions ? `${ch(t.sessions, p.sessions)} vs the previous ${a.span} day${a.span > 1 ? 's' : ''}` : ch(t.sessions, p.sessions)}) and ${fmt.n(t.keyEvents)} key events (${(t.convRate * 100).toFixed(2)}% conversion)` : 'no site sessions in this selection'}${t.spend ? `; ${fmt.money(t.spend)} ad spend returned ${fmt.money(t.revenue)} (${t.roas.toFixed(2)}× ROAS${p.roas ? ', ' + ch(t.roas, p.roas) : ''})` : ''}.`);
   const movers = a.byGroup.filter(g => g.prev.sessions > 50 && g.cur.sessions > 0).map(g => ({ g: g.group, c: g.cur.sessions / g.prev.sessions - 1, cur: g.cur.sessions })).sort((x, y) => x.c - y.c);
   if (movers.length) { const dn = movers[0], up = movers[movers.length - 1];
     if (dn.c < -0.08) out.push(`Biggest fall: **${dn.g}** sessions ${(dn.c * 100).toFixed(0)}%.`);

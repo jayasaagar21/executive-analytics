@@ -61,11 +61,12 @@ const day = (r: Row) => str(r.date).slice(0, 10);
 const addDays = (iso: string, n: number) => new Date(Date.parse(iso) + n * 864e5).toISOString().slice(0, 10);
 function pearson(x: number[], y: number[]) { const n = x.length; if (n < 5) return null; const mx = sum(x, v => v) / n, my = sum(y, v => v) / n; let a = 0, b = 0, c = 0; for (let i = 0; i < n; i++) { a += (x[i] - mx) * (y[i] - my); b += (x[i] - mx) ** 2; c += (y[i] - my) ** 2; } return b && c ? a / Math.sqrt(b * c) : null; }
 
-export function buildCampaignReport(docs: DocumentRecord[], from: string, prevFrom: string, to: string, s: Settings, dm: DataModel): CampaignReport | null {
+export function buildCampaignReport(docs: DocumentRecord[], from: string, prevFrom: string, to: string, s: Settings, dm: DataModel, prevOk = true): CampaignReport | null {
   const rowsOf = (t: DocumentRecord['documentType']) => docs.filter(d => d.documentType === t).flatMap(d => d.rows);
   const paid = rowsOf('marketing-online'), social = rowsOf('organic-social'), web = rowsOf('website-analytics'), sc = rowsOf('search-console');
   if (!paid.length && !web.length && !social.length && !sc.length) return null;
-  const cur = (r: Row) => day(r) > from && day(r) <= to, prev = (r: Row) => day(r) > prevFrom && day(r) <= from;
+  const cur = (r: Row) => day(r) > from && day(r) <= to, prev = (r: Row) => prevOk && day(r) > prevFrom && day(r) <= from;
+  const lastDay = (rs: Row[]) => { let m = ''; for (const r of rs) { const d = day(r); if (d > m) m = d; } return m; };
   const $ = (n: number) => new Intl.NumberFormat(s.currency === 'INR' ? 'en-IN' : 'en-US', { style: 'currency', currency: s.currency, maximumFractionDigits: n < 100 ? 2 : 0 }).format(n);
   const k = (n: number) => Math.round(n).toLocaleString('en-US'), p0 = (x: number) => (x * 100).toFixed(0) + '%';
   const days = Math.round((Date.parse(to) - Date.parse(from)) / 864e5);
@@ -107,13 +108,19 @@ export function buildCampaignReport(docs: DocumentRecord[], from: string, prevFr
   // ── search console: last 5 days vs the 28 before (same window the anomaly check uses) ──
   let search: CampaignReport['search'] = null;
   if (sc.length) {
-    const last = sc.map(day).sort().slice(-1)[0], r5 = addDays(last, -5), r33 = addDays(last, -33);
+    const last = lastDay(sc), r5 = addDays(last, -5), r33 = addDays(last, -33);
     const recentRows = sc.filter(r => day(r) > r5), priorRows = sc.filter(r => day(r) > r33 && day(r) <= r5), cs = sc.filter(cur);
     const wpos = (rs: Row[]) => sum(rs, r => num(r.position) * num(r.impressions)) / Math.max(1, sum(rs, r => num(r.impressions)));
     // a query you rank ~#1 for all year is almost always your brand name
-    const allPos = new Map<string, Row[]>(); for (const r of sc) allPos.set(str(r.query), [...(allPos.get(str(r.query)) ?? []), r]);
-    const brandSet = new Set([...allPos.entries()].filter(([, rs]) => wpos(rs) < 2).map(([q]) => q));
-    const queries = [...new Set(sc.map(r => str(r.query)))].map(q => { const f = (rs: Row[]) => rs.filter(r => str(r.query) === q); return { query: q, brand: brandSet.has(q), clicks: sum(f(cs), r => num(r.clicks)), impressions: sum(f(cs), r => num(r.impressions)), position: wpos(f(cs)), recentPosition: wpos(f(recentRows)), priorPosition: wpos(f(priorRows)) }; }).sort((a, b) => b.clicks - a.clicks);
+    // one pass per query: totals for the period, the last 5 days and the 28 before, and the whole history
+    type QA = { c: number; i: number; pw: number; ri: number; rpw: number; pi: number; ppw: number; ai: number; apw: number };
+    const qa = new Map<string, QA>();
+    for (const r of sc) { const q = str(r.query); let a = qa.get(q); if (!a) qa.set(q, (a = { c: 0, i: 0, pw: 0, ri: 0, rpw: 0, pi: 0, ppw: 0, ai: 0, apw: 0 })); const im = num(r.impressions), pw = num(r.position) * im, d = day(r);
+      a.ai += im; a.apw += pw; if (d > from && d <= to) { a.c += num(r.clicks); a.i += im; a.pw += pw; } if (d > r5) { a.ri += im; a.rpw += pw; } else if (d > r33) { a.pi += im; a.ppw += pw; } }
+    // a query you rank ~#1 for all year is almost always your brand name
+    const brandSet = new Set([...qa.entries()].filter(([, a]) => a.apw / Math.max(1, a.ai) < 2).map(([q]) => q));
+    const queries = [...qa.entries()].map(([q, a]) => ({ query: q, brand: brandSet.has(q), clicks: a.c, impressions: a.i, position: a.pw / Math.max(1, a.i), recentPosition: a.rpw / Math.max(1, a.ri), priorPosition: a.ppw / Math.max(1, a.pi) })).sort((a, b) => b.clicks - a.clicks);
+    const nbDaily = new Map<string, [number, number]>(); for (const r of sc) if (!brandSet.has(str(r.query))) { const d = day(r); let x = nbDaily.get(d); if (!x) nbDaily.set(d, (x = [0, 0])); x[0] += num(r.position) * num(r.impressions); x[1] += num(r.impressions); }
     const perDay = (rs: Row[], f: (r: Row) => number, n: number) => sum(rs, f) / n;
     const scDaily = new Map<string, number>(); for (const r of sc) scDaily.set(day(r), (scDaily.get(day(r)) ?? 0) + num(r.clicks));
     const orgDaily = new Map<string, number>(); for (const r of web) if (channelGroup(str(r.source)) === 'Organic Search') orgDaily.set(day(r), (orgDaily.get(day(r)) ?? 0) + num(r.sessions));
@@ -121,7 +128,7 @@ export function buildCampaignReport(docs: DocumentRecord[], from: string, prevFr
     search = { clicks: sum(cs, r => num(r.clicks)), impressions: sum(cs, r => num(r.impressions)), ctr: sum(cs, r => num(r.clicks)) / Math.max(1, sum(cs, r => num(r.impressions))), position: wpos(cs),
       recent: { position: wpos(recentRows.filter(r => !brandSet.has(str(r.query)))), prior: wpos(priorRows.filter(r => !brandSet.has(str(r.query)))), clicks: perDay(recentRows, r => num(r.clicks), 5), priorClicks: perDay(priorRows, r => num(r.clicks), 28), impressions: perDay(recentRows, r => num(r.impressions), 5), priorImpressions: perDay(priorRows, r => num(r.impressions), 28) },
       queries, clicksVsSessionsR: both.length > 5 ? pearson(both.map(d => scDaily.get(d)!), both.map(d => orgDaily.get(d)!)) : null,
-      daily: both.sort().map(d => { const rs = sc.filter(r => day(r) === d && !brandSet.has(str(r.query))); return { date: d, clicks: scDaily.get(d)!, sessions: orgDaily.get(d)!, position: +wpos(rs).toFixed(1) }; }) };
+      daily: both.sort().map(d => { const x = nbDaily.get(d); return { date: d, clicks: scDaily.get(d)!, sessions: orgDaily.get(d)!, position: x && x[1] ? +(x[0] / x[1]).toFixed(1) : 0 }; }) };
   }
 
   // daily paid vs organic sessions + spend
@@ -157,12 +164,17 @@ export function buildCampaignReport(docs: DocumentRecord[], from: string, prevFr
       const slipped = search.queries.filter(q => !q.brand && q.recentPosition - q.priorPosition > 1.5).sort((a, b) => b.impressions - a.impressions);
       if (Math.abs(imp) < 0.15 && search.recent.position - search.recent.prior > 1.5) {
         wrong.push({ kind: 'Explained', sources: ['Search Console'], metric: `pos ${search.recent.prior.toFixed(1)} → ${search.recent.position.toFixed(1)}`, title: `Why: non-brand rankings slipped from position ${search.recent.prior.toFixed(1)} to ${search.recent.position.toFixed(1)}`, detail: `Impressions held (${imp >= 0 ? '+' : ''}${p0(imp)}), so demand didn't fall; the site dropped down the results for ${slipped.slice(0, 3).map(q => `“${q.query}”`).join(', ')}${slipped.length > 3 ? ` and ${slipped.length - 3} more` : ''}. Brand queries are unaffected.` });
-        actions.push(`Check what changed on ${[...new Set(slipped.slice(0, 3).map(q => sc.find(r => str(r.query) === q.query)?.page).filter(Boolean).map(u => str(u).replace(/^https?:\/\/[^/]+/, '') || '/'))].join(', ')} around ${addDays(sc.map(day).sort().slice(-1)[0], -5)}: releases, titles, canonical tags or a Google update.`);
+        actions.push(`Check what changed on ${[...new Set(slipped.slice(0, 3).map(q => sc.find(r => str(r.query) === q.query)?.page).filter(Boolean).map(u => str(u).replace(/^https?:\/\/[^/]+/, '') || '/'))].join(', ')} around ${addDays(lastDay(sc), -5)}: releases, titles, canonical tags or a Google update.`);
       }
     }
   } else if (orgSearch && orgSearch.change < -0.15) wrong.push({ kind: 'Unexpected change', sources: ['GA4'], metric: p0(orgSearch.change), title: `Organic search sessions down ${p0(-orgSearch.change)}`, detail: 'Upload a Search Console export to see whether rankings or demand moved.' });
-  const ref = channels.find(c => c.group === 'Referral'), anomalyRef = dm.relations && web.length ? (() => { const last = web.map(day).sort().slice(-1)[0]; const rec = sum(web.filter(r => channelGroup(str(r.source)) === 'Referral' && day(r) > addDays(last, -5)), r => num(r.sessions)) / 5; const pri = sum(web.filter(r => channelGroup(str(r.source)) === 'Referral' && day(r) > addDays(last, -33) && day(r) <= addDays(last, -5)), r => num(r.sessions)) / 28; return pri ? rec / pri - 1 : 0; })() : 0;
-  if (ref && anomalyRef < -0.25) { const src = web.filter(r => channelGroup(str(r.source)) === 'Referral').map(r => str(r.source))[0]; wrong.push({ kind: 'Unexpected change', sources: ['GA4'], metric: p0(anomalyRef), title: `Referral traffic from ${src.split(' /')[0]} fell ${p0(-anomalyRef)} in the last 5 days`, detail: `No other source explains it; the linking page may have changed or removed the link.` }); actions.push(`Ask ${src.split(' /')[0]} whether the link to Northwind was moved or removed.`); }
+  // referral: the single source that fell most in the last 5 days against the 28 before
+  if (web.length && channels.some(c => c.group === 'Referral')) {
+    const last = lastDay(web), a5 = addDays(last, -5), a33 = addDays(last, -33); const by = new Map<string, [number, number]>();
+    for (const r of web) { if (channelGroup(str(r.source)) !== 'Referral') continue; const d = day(r); if (d <= a33) continue; const src = str(r.source); let x = by.get(src); if (!x) by.set(src, (x = [0, 0])); if (d > a5) x[0] += num(r.sessions); else x[1] += num(r.sessions); }
+    const worst = [...by.entries()].map(([src, [rec, pri]]) => ({ src, rec: rec / 5, pri: pri / 28 })).filter(x => x.pri >= 20).map(x => ({ ...x, ch: x.rec / x.pri - 1 })).sort((x, y) => x.ch - y.ch)[0];
+    if (worst && worst.ch < -0.25) { const name = worst.src.split(' /')[0]; wrong.push({ kind: 'Unexpected change', sources: ['GA4'], metric: p0(worst.ch), title: `Referral traffic from ${name} fell ${p0(-worst.ch)} in the last 5 days`, detail: `${k(worst.rec)} sessions a day against ${k(worst.pri)} in the 4 weeks before. No other source moved with it; the linking page may have changed or removed the link.` }); actions.push(`Ask ${name} whether the link to your site was moved or removed.`); }
+  }
   const bad = [...camps].filter(c => c.spend > 0 && (c.revenue / c.spend - 1) * 100 < s.roiBenchmark / 2).sort((a, b) => a.revenue / a.spend - b.revenue / b.spend)[0];
   if (bad) { wrong.push({ kind: 'Detractor', sources: ['Paid media'], metric: `${(bad.revenue / bad.spend).toFixed(2)}× ROAS`, title: `${bad.campaign} returned ${(bad.revenue / bad.spend).toFixed(2)}× its spend`, detail: `${$(bad.spend)} spend → ${$(bad.revenue)} platform revenue, the weakest of ${camps.length} campaigns.` }); }
   const lost = camps.filter(c => c.clicks > 0 && c.tagged < 0.5).sort((a, b) => a.tagged - b.tagged)[0];

@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { ShieldCheck, Users, KeyRound, UserPlus } from 'lucide-react';
 import { PageHead, Panel, Toggle, ConfirmButton } from '../components/ui';
+import { AiSettings, VoiceSettings } from '../components/AiVoiceSettings';
 import { useData } from '../state/data';
 import { useAuth } from '../state/auth';
 import { useToast } from '../state/toast';
@@ -65,6 +66,8 @@ export function Settings() {
       </Panel>}
       {mode === 'cloud' && user!.role === 'Admin' && <Team />}
     </div>
+      <AiSettings />
+      <VoiceSettings />
     <Teams teams={settings.teams?.length ? settings.teams : DEFAULT_TEAMS} set={t => setSettings({ teams: t })} locked={lockBiz || user!.role === 'Executive'} />
   </>;
 }

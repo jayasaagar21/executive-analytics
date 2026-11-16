@@ -75,7 +75,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [settings.theme, settings.compact]);
 
   const visibleDocs = useMemo(() => docs.filter(d => canView(user!.role, d.folderId)), [docs, user]);
-  const model = useMemo(() => buildModel(visibleDocs, settings), [visibleDocs, settings]);
+  // only the settings that change a number rebuild the model; adding an action or switching theme does not
+  const calcKey = `${settings.range}|${settings.monthlyTarget}|${settings.avgOrderValue}|${settings.roiBenchmark}|${settings.anomalyThreshold}|${settings.currency}`;
+  const model = useMemo(() => buildModel(visibleDocs, settings), [visibleDocs, calcKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const api: DataCtx = {
     store, docs, visibleDocs, loading, error, model, settings, dismissed,
@@ -84,6 +86,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
     restoreInsights: () => setDismissed([]),
     async addFromFile(file, o) {
       const parsed = o.parsed ?? await parseFile(file, o.type, settings.avgOrderValue);
+      const fp = parsed.meta.quality?.fingerprint; const twin = fp && !o.sample ? docs.find(d => d.documentType === parsed.type && d.meta.quality?.fingerprint === fp) : undefined;
+      if (twin) throw new Error(`same data as “${twin.fileName}”, already uploaded. Not added, so nothing is counted twice.`);
       const doc: DocumentRecord = {
         id: uid(), ownerId: user!.id, fileName: file.name, fileSize: file.size, documentType: parsed.type, folderId: o.folderId ?? FOLDER_FOR[parsed.type],
         uploadedAt: new Date().toISOString(), uploadedBy: user!.fullName, status: 'processed', meta: parsed.meta, rows: parsed.rows,

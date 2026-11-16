@@ -1,43 +1,64 @@
 /**
  * The assistant answers from the same Model the dashboards use.
- * Engines, in order of preference:
- *   1. Supabase Edge Function "ask" (Claude, key kept server-side)  — cloud mode
- *   2. Claude through the viewer's account                           — when running as a Claude artifact
- *   3. Built-in answers computed from the data                       — always available, no AI needed
+ * Every figure is computed in the browser first; a model, when one is connected, only phrases the answer.
+ * Engines, in order:
+ *   1. The AI model the user connected in Settings (Claude, GPT, Gemini, or their own)   — optional
+ *   2. The workspace's server-side model, if this deployment has one                      — optional
+ *   3. Built-in answers computed from the data                                            — always there
  */
 import { supabase } from './supabase';
 import { digest, money, type Model } from './analytics';
 export { money };
 import type { Settings } from './types';
+import { complete, llmReady, unverifiedNumbers } from './llm';
 
-export type Engine = 'cloud' | 'claude' | 'built-in';
-export interface Answer { text: string; engine: Engine; sources: string[] }
+export type Engine = 'llm' | 'cloud' | 'claude' | 'built-in';
+export interface Answer { text: string; engine: Engine; sources: string[]; unverified?: string[] }
 type Msg = { role: 'user' | 'assistant'; content: string };
 
 interface SampleFn { (input: string | Msg[], opts?: Record<string, unknown>): Promise<{ text: string }> }
 let samplePromise: Promise<SampleFn | null> | null = null;
 function claudeSample(): Promise<SampleFn | null> {
-  const c = (window as unknown as { claude?: { use(n: string): Promise<unknown> } }).claude;
+  const c = typeof window === 'undefined' ? undefined : (window as unknown as { claude?: { use(n: string): Promise<unknown> } }).claude;
   if (!c?.use) return Promise.resolve(null);
   return (samplePromise ??= c.use('sample').then(s => (s as SampleFn) ?? null).catch(() => null));
 }
-export async function availableEngine(): Promise<Engine> { if (supabase) return 'cloud'; return (await claudeSample()) ? 'claude' : 'built-in'; }
+export async function availableEngine(): Promise<Engine> { if (llmReady()) return 'llm'; if (supabase) return 'cloud'; return (await claudeSample()) ? 'claude' : 'built-in'; }
+
+const systemPrompt = (s: Settings, dg: unknown) => `You are the analytics assistant inside an executive dashboard. Answer using ONLY the JSON data below (currency ${s.currency}). Quote figures exactly as they appear there; do not estimate, extrapolate or invent a number. If the data cannot answer the question, say which upload would. Format: one sentence with the answer first, then up to five "- " bullets with the supporting numbers, then one recommended action naming who should do it. Use **bold** for key figures. No tables. Under 150 words.\n\nDATA: ${JSON.stringify(dg)}`;
+const turns = (h: Msg[]) => { const x = h.filter(m => m.content).slice(-6); while (x.length && x[0].role !== 'user') x.shift(); return x.filter((m, i) => i === 0 || m.role !== x[i - 1].role); };
 
 export async function ask(question: string, m: Model, s: Settings, history: Msg[], onText?: (t: string) => void): Promise<Answer> {
-  const dg = digest(m); const sources = m.sources.length ? m.sources : [];
-  if (supabase) {
-    const { data, error } = await supabase.functions.invoke('ask', { body: { question, digest: dg, history: history.slice(-8) } });
-    if (!error && data?.text) return { text: data.text, engine: 'cloud', sources };
-  }
-  const sample = await claudeSample();
-  if (sample) {
+  const dg = digest(m); const sources = m.sources.length ? m.sources : []; let note = '';
+  if (llmReady()) {
     try {
-      const sys = `You are the analytics assistant in an executive dashboard. Answer using ONLY this JSON data (currency ${s.currency}); if it isn't there, say which upload would answer it. Lead with a one-sentence answer, then up to five "- " bullets with the supporting numbers, then one recommended action. Use **bold** for key figures. No tables. Under 160 words.\n\nDATA: ${JSON.stringify(dg)}`;
-      const res = await sample([{ role: 'user', content: sys }, { role: 'assistant', content: 'Understood.' }, ...history.slice(-6), { role: 'user', content: question }], { modelTier: 'default', cache: false, onText: onText ? ({ text }: { text: string }) => onText(text) : undefined });
-      if (res.text) return { text: res.text, engine: 'claude', sources };
-    } catch { /* fall through to built-in */ }
+      const h = turns(history); if (h.length && h[h.length - 1].role === 'user') h.pop();
+      const text = await complete(systemPrompt(s, dg), [...h, { role: 'user', content: question }]);
+      if (text) { const bad = unverifiedNumbers(text, dg); return { text: bad.length ? `${text}\n\n*Check before use: ${bad.slice(0, 6).join(', ')} ${bad.length > 1 ? 'do' : 'does'} not appear in your data as stated. The AI model worked ${bad.length > 1 ? 'them' : 'it'} out.*` : text, engine: 'llm', sources, unverified: bad }; }
+    } catch (e) { note = `\n\n*The AI model did not answer (${e instanceof Error ? e.message : 'error'}), so this is the built-in answer.*`; }
+  } else {
+    if (supabase) {
+      const { data, error } = await supabase.functions.invoke('ask', { body: { question, digest: dg, history: history.slice(-8) } });
+      if (!error && data?.text) return { text: data.text, engine: 'cloud', sources };
+    }
+    const sample = await claudeSample();
+    if (sample) {
+      try {
+        const res = await sample([{ role: 'user', content: systemPrompt(s, dg) }, { role: 'assistant', content: 'Understood.' }, ...history.slice(-6), { role: 'user', content: question }], { modelTier: 'default', cache: false, onText: onText ? ({ text }: { text: string }) => onText(text) : undefined });
+        if (res.text) return { text: res.text, engine: 'claude', sources };
+      } catch { /* fall through to built-in */ }
+    }
   }
-  return { text: builtIn(question, m, s), engine: 'built-in', sources };
+  return { text: builtIn(question, m, s) + note, engine: 'built-in', sources };
+}
+
+/** Rewrite a drafted message with the connected model. Returns null when no model is connected or it fails. */
+export async function rewrite(prompt: string): Promise<string | null> {
+  try {
+    if (llmReady()) return (await complete('You edit short business messages. Keep every number, name and date exactly as given. Return only the message body, no preamble.', [{ role: 'user', content: prompt }], undefined, 500)) || null;
+    const sample = await claudeSample(); if (sample) return (await sample(prompt, { modelTier: 'default', cache: false })).text || null;
+  } catch { /* keep the draft */ }
+  return null;
 }
 
 /* ─────────────── built-in answers ─────────────── */

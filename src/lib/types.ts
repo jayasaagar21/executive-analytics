@@ -28,6 +28,8 @@ export interface DocumentMeta {
   mapped: string[];
   dateRange?: { start: string; end: string };
   totals?: Record<string, number>;
+  /** What the parser did with the file: the basis of the data checks. */
+  quality?: { read: number; kept: number; skippedBlank: number; skippedTotals: number; duplicates: number; invalid: Record<string, number>; numberFormat: string; dateFormat: string; fingerprint: string };
 }
 
 export interface DocumentRecord {
@@ -73,6 +75,8 @@ export interface Settings {
   currency: 'USD' | 'INR' | 'EUR' | 'GBP';
   teams: TeamContact[];
   actions: ActionItem[];
+  /** Where "Send" opens the drafted message. */
+  sendVia: 'gmail' | 'outlook' | 'mail';
 }
 
 export const DEFAULT_TEAMS: TeamContact[] = [
@@ -87,5 +91,5 @@ export const DEFAULT_TEAMS: TeamContact[] = [
 
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', landing: 'dashboard', range: 90, monthlyTarget: 400000, avgOrderValue: 150,
-  roiBenchmark: 150, anomalyThreshold: 25, compact: false, currency: 'USD', teams: DEFAULT_TEAMS, actions: [],
+  roiBenchmark: 150, anomalyThreshold: 25, compact: false, currency: 'USD', teams: DEFAULT_TEAMS, actions: [], sendVia: 'gmail',
 };

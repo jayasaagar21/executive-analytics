@@ -1,7 +1,7 @@
 {
   "name": "executive-ai-analytics",
   "private": true,
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,9 @@
     "build:preview": "vite build --mode preview",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.app.json",
-    "test": "tsx scripts/smoke.ts"
+    "test": "tsx scripts/smoke.ts && tsx scripts/verify.ts",
+    "verify": "tsx scripts/verify.ts",
+    "verify:tz": "TZ=Asia/Kolkata tsx scripts/verify.ts && TZ=America/Los_Angeles tsx scripts/verify.ts && TZ=Europe/Amsterdam tsx scripts/verify.ts && TZ=Pacific/Auckland tsx scripts/verify.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.0",

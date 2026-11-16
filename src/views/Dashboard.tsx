@@ -11,7 +11,7 @@ export function SampleBanner({ onUpload }: { onUpload: () => void }) {
   if (!model.sampleOnly) return null;
   return <div className="rounded-xl border border-[color:var(--target)]/40 bg-target-soft px-4 py-3 flex items-center gap-3 flex-wrap text-[13px]">
     <FlaskConical size={17} className="text-[color:var(--target)]" />
-    <span className="flex-1 min-w-[220px]">You're looking at the <b>sample workspace</b>. Every number below is computed from four generated files, the same way your own uploads will be.</span>
+    <span className="flex-1 min-w-[220px]">You're looking at the <b>sample workspace</b>. Every number below is computed from eight generated files, the same way your own uploads will be.</span>
     <button className="btn !h-8" onClick={onUpload}>Upload my files</button>
     <button className="btn btn-ghost !h-8" onClick={removeSample}>Remove sample</button>
   </div>;

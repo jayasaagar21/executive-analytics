@@ -21,12 +21,14 @@ function lastMonths(endIso: string, n: number) { const out: string[] = []; const
 
 /* ─────────────── model ─────────────── */
 export interface CampaignAgg { name: string; platform: string; spend: number; revenue: number; conversions: number; clicks: number; impressions: number; ctr: number; cvr: number; cpa: number; roi: number; estimated: boolean }
-export interface Insight { id: string; kind: 'anomaly' | 'performance' | 'opportunity' | 'risk' | 'milestone'; severity: 'critical' | 'warning' | 'info' | 'success'; title: string; body: string; metric?: string; value?: string; change?: number; action: string; spark?: number[]; source: string; view: string }
+export interface Insight { calc?: string; confidence?: 'High' | 'Medium'; impact?: number; id: string; kind: 'anomaly' | 'performance' | 'opportunity' | 'risk' | 'milestone'; severity: 'critical' | 'warning' | 'info' | 'success'; title: string; body: string; metric?: string; value?: string; change?: number; action: string; spark?: number[]; source: string; view: string }
 
 export interface Model {
   has: { marketing: boolean; web: boolean; finance: boolean; customers: boolean; any: boolean };
   sampleOnly: boolean;
-  asOf: string; from: string; prevFrom: string; rangeDays: number;
+  asOf: string; from: string; prevFrom: string; rangeDays: number; today: string;
+  /** Is there a full previous period to compare against, per source? When not, no change figures are shown. */
+  compare: { marketing: boolean; web: boolean; revenue: boolean };
   sources: string[];
   marketing: ReturnType<typeof marketingModel> | null;
   web: ReturnType<typeof webModel> | null;
@@ -35,7 +37,7 @@ export interface Model {
   revenueMonthly: { key: string; month: string; revenue: number; target: number; forecast?: number; lo?: number; hi?: number; partial?: boolean }[];
   revenueSource: 'invoices' | 'marketing' | 'none';
   revenueKpi: { cur: number; prev: number };
-  forecast: { next: number; growth: number; slope: number } | null;
+  forecast: { next: number; growth: number; slope: number; months: number; band: number } | null;
   funnel: { stage: string; value: number; rate: number }[];
   insights: Insight[];
   headline: string;
@@ -45,9 +47,9 @@ export interface Model {
 
 function dateOf(r: Row, k: string) { const v = str(r[k]); return v.length >= 10 ? v.slice(0, 10) : ''; }
 
-function marketingModel(rows: Row[], from: string, prevFrom: string, to: string, s: Settings) {
+function marketingModel(rows: Row[], from: string, prevFrom: string, to: string, s: Settings, prevOk: boolean) {
   const cur = rows.filter(r => { const d = dateOf(r, 'date'); return !d || (d > from && d <= to); });
-  const prev = rows.filter(r => { const d = dateOf(r, 'date'); return d && d > prevFrom && d <= from; });
+  const prev = prevOk ? rows.filter(r => { const d = dateOf(r, 'date'); return d && d > prevFrom && d <= from; }) : [];
   const tot = (xs: Row[]) => ({ spend: sum(xs, r => num(r.spend)), revenue: sum(xs, r => num(r.revenue)), conversions: sum(xs, r => num(r.conversions)), clicks: sum(xs, r => num(r.clicks)), impressions: sum(xs, r => num(r.impressions)) });
   const t = tot(cur), p = tot(prev);
   const agg = (name: string, platform: string, xs: Row[]): CampaignAgg => {
@@ -72,26 +74,29 @@ function marketingModel(rows: Row[], from: string, prevFrom: string, to: string,
   return { t, p, campaigns, platforms, prevPlatforms, daily, weekday: wd, weekendCpa, weekdayCpa, matrix, benchmark, roi: t.spend ? ((t.revenue - t.spend) / t.spend) * 100 : 0, prevRoi: p.spend ? ((p.revenue - p.spend) / p.spend) * 100 : 0, estimated: cur.some(r => r.revenueEstimated) };
 }
 
-function webModel(rows: Row[], from: string, prevFrom: string, to: string, s: Settings) {
+function webModel(rows: Row[], from: string, prevFrom: string, to: string, s: Settings, prevOk: boolean) {
   const cur = rows.filter(r => { const d = dateOf(r, 'date'); return !d || (d > from && d <= to); });
-  const prev = rows.filter(r => { const d = dateOf(r, 'date'); return d && d > prevFrom && d <= from; });
+  const prev = prevOk ? rows.filter(r => { const d = dateOf(r, 'date'); return d && d > prevFrom && d <= from; }) : [];
   const tot = (xs: Row[]) => { const ses = sum(xs, r => num(r.sessions)); const bw = sum(xs, r => num(r.sessions) * num(r.bounceRate)); const dw = sum(xs, r => num(r.sessions) * num(r.avgDuration)); return { sessions: ses, users: sum(xs, r => num(r.users)), pageviews: sum(xs, r => num(r.pageviews)), conversions: sum(xs, r => num(r.conversions)), bounce: ses ? bw / ses : 0, duration: ses ? dw / ses : 0 }; };
   const t = tot(cur), p = tot(prev);
-  const by = (k: string) => [...group(cur, r => str(r[k]) || '(not set)').entries()].map(([name, xs]) => ({ name, ...tot(xs), prev: tot(prev.filter(r => (str(r[k]) || '(not set)') === name)) })).sort((a, b) => b.sessions - a.sessions);
+  const by = (k: string) => { const pg = group(prev, r => str(r[k]) || '(not set)'); return [...group(cur, r => str(r[k]) || '(not set)').entries()].map(([name, xs]) => ({ name, ...tot(xs), prev: tot(pg.get(name) ?? []) })).sort((a, b) => b.sessions - a.sessions); };
   const daily = [...group(cur.filter(r => dateOf(r, 'date')), r => dateOf(r, 'date')).entries()].sort(([a], [b]) => a.localeCompare(b)).map(([d, xs]) => ({ date: d, ...tot(xs) }));
   // anomaly: last 5 days per source vs the 28 days before, same weekday mix
   const all = rows.filter(r => dateOf(r, 'date'));
-  const anomalies: { source: string; change: number; recent: number; baseline: number; spark: number[] }[] = [];
+  const anomalies: { source: string; change: number; recent: number; baseline: number; spark: number[]; z: number }[] = [];
   if (all.length) {
-    const last = all.map(r => dateOf(r, 'date')).sort().pop()!;
+    let last = ''; for (const r of all) { const d = dateOf(r, 'date'); if (d > last) last = d; }
     const recentFrom = addDays(last, -5), baseFrom = addDays(last, -33);
     for (const [src, xs] of group(all, r => str(r.source) || 'All traffic')) {
-      const perDay = (a: string, b: string) => { const g = group(xs.filter(r => dateOf(r, 'date') > a && dateOf(r, 'date') <= b), r => dateOf(r, 'date')); return [...g.entries()].sort(([x], [y]) => x.localeCompare(y)).map(([, v]) => sum(v, r => num(r.sessions))); };
+      const byDay = new Map<string, number>(); for (const r of xs) { const d = dateOf(r, 'date'); if (d > baseFrom) byDay.set(d, (byDay.get(d) ?? 0) + num(r.sessions)); }
+      const perDay = (a: string, b: string) => [...byDay.entries()].filter(([d]) => d > a && d <= b).sort(([x], [y]) => x.localeCompare(y)).map(([, v]) => v);
       const rec = perDay(recentFrom, last), base = perDay(baseFrom, recentFrom);
       if (rec.length < 3 || base.length < 14) continue;
       const rm = sum(rec, x => x) / rec.length, bm = sum(base, x => x) / base.length;
       const ch = pct(rm, bm);
-      if (Math.abs(ch) * 100 >= s.anomalyThreshold) anomalies.push({ source: src, change: ch, recent: rm, baseline: bm, spark: perDay(addDays(last, -14), last) });
+      // how unusual is it? the recent average against day-to-day variation in the baseline (standard error of a 5-day mean)
+      const sd = Math.sqrt(sum(base, x => (x - bm) ** 2) / Math.max(1, base.length - 1)); const z = sd ? (rm - bm) / (sd / Math.sqrt(rec.length)) : (rm === bm ? 0 : 99 * Math.sign(rm - bm));
+      if (Math.abs(ch) * 100 >= s.anomalyThreshold && Math.abs(z) >= 3 && bm >= 20) anomalies.push({ source: src, change: ch, recent: rm, baseline: bm, spark: perDay(addDays(last, -14), last), z });
     }
   }
   return { t, p, sources: by('source'), pages: by('page'), devices: by('device'), daily, anomalies: anomalies.sort((a, b) => a.change - b.change) };
@@ -137,16 +142,29 @@ function linreg(ys: number[]) {
 }
 
 /* ─────────────── build ─────────────── */
-export function buildModel(docs: DocumentRecord[], s: Settings): Model {
-  const use = dailyDocs(docs.filter(d => d.status === 'processed' && d.includeInDashboard));
+const isoLocal = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+/** Invoice status and days late are worked out against today, every time, so they never go stale after upload. */
+export function ageInvoice(r: Row, today: string): Row {
+  const paid = r.status === 'paid', due = dateOf(r, 'dueDate'); const late = !paid && !!due && due < today;
+  return { ...r, status: paid ? 'paid' : late || (r.status === 'overdue' && !due) ? 'overdue' : 'pending', daysOutstanding: late ? Math.round((Date.parse(today) - Date.parse(due)) / D) : 0 };
+}
+const minDate = (rows: Row[], k: string) => { let m = ''; for (const r of rows) { const d = dateOf(r, k); if (d && (!m || d < m)) m = d; } return m; };
+const maxDate = (rows: Row[], k: string) => { let m = ''; for (const r of rows) { const d = dateOf(r, k); if (d > m) m = d; } return m; };
+
+export function buildModel(docs: DocumentRecord[], s: Settings, now: Date = new Date()): Model {
+  const today = isoLocal(now);
+  const use = dailyDocs(docs.filter(d => d.status === 'processed' && d.includeInDashboard)).map(d => (d.documentType === 'financial-invoices' ? { ...d, rows: d.rows.map(r => ageInvoice(r, today)) } : d));
   const rowsOf = (t: DocumentRecord['documentType']) => use.filter(d => d.documentType === t).flatMap(d => d.rows);
   const mk = rowsOf('marketing-online'), web = rowsOf('website-analytics'), fin = rowsOf('financial-invoices'), cus = rowsOf('customer-data');
-  const allDates = [...mk.map(r => dateOf(r, 'date')), ...web.map(r => dateOf(r, 'date')), ...fin.map(r => dateOf(r, 'issueDate')), ...cus.map(r => dateOf(r, 'lastPurchase'))].filter(Boolean).sort();
-  const asOf = allDates.length ? allDates[allDates.length - 1] : new Date().toISOString().slice(0, 10);
+  const asOf = [maxDate(mk, 'date'), maxDate(web, 'date'), maxDate(fin, 'issueDate'), maxDate(cus, 'lastPurchase')].sort().pop() || today;
   const from = addDays(asOf, -s.range), prevFrom = addDays(asOf, -2 * s.range);
   const has = { marketing: mk.length > 0, web: web.length > 0, finance: fin.length > 0, customers: cus.length > 0, any: use.length > 0 };
-  const marketing = has.marketing ? marketingModel(mk, from, prevFrom, asOf, s) : null;
-  const webm = has.web ? webModel(web, from, prevFrom, asOf, s) : null;
+  // a change figure needs a whole previous period: the source's history must reach back to its start
+  const covers = (first: string) => !!first && first <= addDays(prevFrom, 2);
+  const compare = { marketing: covers(minDate(mk, 'date')), web: covers(minDate(web, 'date')), revenue: covers(has.finance ? minDate(fin, 'issueDate') : minDate(mk, 'date')) };
+  const partial = addDays(asOf, 1).slice(8, 10) !== '01'; // the latest month is incomplete unless the data ends on its last day
+  const marketing = has.marketing ? marketingModel(mk, from, prevFrom, asOf, s, compare.marketing) : null;
+  const webm = has.web ? webModel(web, from, prevFrom, asOf, s, compare.web) : null;
   const finance = has.finance ? financeModel(fin, from, asOf) : null;
   const customers = has.customers ? customerModel(cus, asOf) : null;
 
@@ -157,32 +175,32 @@ export function buildModel(docs: DocumentRecord[], s: Settings): Model {
   if (revenueSource === 'invoices') for (const r of fin) { const k = monthKey(dateOf(r, 'issueDate')); revByMonth.set(k, (revByMonth.get(k) ?? 0) + num(r.amount)); }
   if (revenueSource === 'marketing') for (const r of mk) { const k = monthKey(dateOf(r, 'date')); revByMonth.set(k, (revByMonth.get(k) ?? 0) + num(r.revenue)); }
   const revenueMonthly: Model['revenueMonthly'] = months.map(k => ({ key: k, month: monthLabel(k), revenue: Math.round(revByMonth.get(k) ?? 0), target: s.monthlyTarget }));
-  if (asOf.slice(8, 10) < '25') revenueMonthly[revenueMonthly.length - 1].partial = true;
+  if (partial) revenueMonthly[revenueMonthly.length - 1].partial = true;
   const inRange = (d: string, a: string, b: string) => d > a && d <= b;
   const revenueKpi = revenueSource === 'invoices'
-    ? { cur: sum(fin.filter(r => inRange(dateOf(r, 'issueDate'), from, asOf)), r => num(r.amount)), prev: sum(fin.filter(r => inRange(dateOf(r, 'issueDate'), prevFrom, from)), r => num(r.amount)) }
+    ? { cur: sum(fin.filter(r => inRange(dateOf(r, 'issueDate'), from, asOf)), r => num(r.amount)), prev: compare.revenue ? sum(fin.filter(r => inRange(dateOf(r, 'issueDate'), prevFrom, from)), r => num(r.amount)) : 0 }
     : marketing ? { cur: marketing.t.revenue, prev: marketing.p.revenue } : { cur: 0, prev: 0 };
   let forecast: Model['forecast'] = null;
   const series = revenueMonthly.filter(m => m.revenue > 0);
   // the latest month is usually partial; leave it out of the fit
-  const fitOn = series.length >= 4 ? series.slice(0, asOf.slice(8, 10) < '25' ? -1 : undefined) : [];
+  const fitOn = series.length >= 4 ? series.slice(0, partial ? -1 : undefined) : [];
   if (fitOn.length >= 3) {
     const { slope, icpt, resid } = linreg(fitOn.map(m => m.revenue));
     const n0 = fitOn.length;
     const last = revenueMonthly[revenueMonthly.length - 1];
     const base = new Date(last.key + '-01T00:00:00Z');
-    if (asOf.slice(8, 10) < '25') { last.forecast = Math.round(icpt + slope * (n0)); last.lo = Math.round(last.forecast - 1.64 * resid); last.hi = Math.round(last.forecast + 1.64 * resid); }
+    if (partial) { last.forecast = Math.round(icpt + slope * (n0)); last.lo = Math.round(last.forecast - 1.64 * resid); last.hi = Math.round(last.forecast + 1.64 * resid); }
     const lastActual = fitOn[fitOn.length - 1];
     const idx = revenueMonthly.indexOf(lastActual as typeof revenueMonthly[number]);
     if (idx >= 0) { revenueMonthly[idx].forecast = revenueMonthly[idx].revenue; revenueMonthly[idx].lo = revenueMonthly[idx].revenue; revenueMonthly[idx].hi = revenueMonthly[idx].revenue; }
     for (let i = 1; i <= 4; i++) {
       const k = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + i, 1)).toISOString().slice(0, 7);
-      const step = n0 + (asOf.slice(8, 10) < '25' ? i : i - 1);
+      const step = n0 + (partial ? i : i - 1);
       const f = Math.max(0, Math.round(icpt + slope * step)); const band = 1.64 * resid * Math.sqrt(1 + i / 4);
       revenueMonthly.push({ key: k, month: monthLabel(k), revenue: NaN, target: s.monthlyTarget, forecast: f, lo: Math.max(0, Math.round(f - band)), hi: Math.round(f + band) });
     }
     const lastFit = icpt + slope * (n0 - 1);
-    forecast = { next: Math.max(0, Math.round(icpt + slope * n0)), growth: lastFit ? slope / lastFit : 0, slope };
+    forecast = { next: Math.max(0, Math.round(icpt + slope * (partial ? n0 + 1 : n0))), growth: lastFit ? slope / lastFit : 0, slope, months: n0, band: Math.round(1.64 * resid) };
   }
 
   // journey: impressions → clicks → conversions (or sessions → engaged → conversions without ad data)
@@ -192,11 +210,14 @@ export function buildModel(docs: DocumentRecord[], s: Settings): Model {
   else if (webm) { pushF('Sessions', webm.t.sessions); pushF('Engaged sessions', Math.round(webm.t.sessions * (1 - webm.t.bounce / 100))); pushF('Conversions', webm.t.conversions); }
 
   const data = buildDataModel(use, from, asOf, asOf);
-  const campaign = buildCampaignReport(use, from, prevFrom, asOf, s, data);
+  const campaign = buildCampaignReport(use, from, prevFrom, asOf, s, data, compare.web);
   const order = { critical: 0, warning: 1, info: 2, success: 3 };
-  const insights = [...buildInsights({ marketing, web: webm, finance, customers, forecast, revenueMonthly, s }), ...combinedInsights(data, webm, s), ...campaignInsights(campaign)].sort((a, b) => order[a.severity] - order[b.severity]);
+  const insights = [...buildInsights({ marketing, web: webm, finance, customers, forecast, revenueMonthly, s }), ...combinedInsights(data, webm, s), ...campaignInsights(campaign)].sort((a, b) => order[a.severity] - order[b.severity] || Number(b.kind === 'anomaly') - Number(a.kind === 'anomaly') || (b.impact ?? 0) - (a.impact ?? 0)); // sudden changes first (they are time-sensitive), then the most money at stake
+  // when another source explains a drop, say so on the drop itself: one finding, its cause, one action
+  const why = insights.find(i => i.id === 'c-why-organic'), drop = insights.find(i => i.id.startsWith('web-anom-') && /organic/i.test(i.id) && (i.change ?? 0) < 0);
+  if (why && drop) { drop.body += ` Cause: ${why.title.replace('Organic drop explained: ', '')}; ${why.body.split('; ').slice(1).join('; ') || why.body}`; drop.action = why.action; drop.source = 'GA4 × Search Console'; drop.confidence = 'High'; insights.splice(insights.indexOf(why), 1); }
   const sampleOnly = use.length > 0 && use.every(d => d.sample);
-  const model: Model = { has, sampleOnly, asOf, from, prevFrom, rangeDays: s.range, sources: use.map(d => d.fileName), marketing, web: webm, finance, customers, revenueMonthly, revenueSource, revenueKpi, forecast, funnel, insights, headline: '', data, campaign };
+  const model: Model = { has, sampleOnly, asOf, from, prevFrom, rangeDays: s.range, today, compare, sources: use.map(d => d.fileName), marketing, web: webm, finance, customers, revenueMonthly, revenueSource, revenueKpi, forecast, funnel, insights, headline: '', data, campaign };
   model.headline = headline(model);
   return model;
 }
@@ -221,15 +242,16 @@ function combinedInsights(dm: DataModel, web: Model['web'], s: Settings): Insigh
     ? { id: 'x-churned-owes-' + c.client, kind: 'risk', severity: 'critical', source: 'Invoices × CRM', view: 'datamodel', metric: 'Overdue', value: $(c.overdue),
         title: `${c.crmName} is marked ${c.status.toLowerCase()} in the CRM but still owes ${$(c.overdue)}`,
         body: `Invoices to “${c.client}” match CRM account “${c.crmName}” (${c.segment}). The oldest unpaid invoice is ${c.oldestLate} days late; the last order was ${c.lastOrder}.`,
-        action: 'Send it to collections before the account is closed out.' }
+        action: 'Send it to collections before the account is closed out.', impact: c.overdue, confidence: 'High', calc: `Unpaid invoices past due for “${c.client}”, matched to the CRM by company name` }
     : { id: 'x-at-risk-' + c.client, kind: 'risk', severity: 'warning', source: 'Invoices × CRM', view: 'datamodel', metric: 'Overdue', value: $(c.overdue),
         title: `${c.client} owes ${$(c.overdue)} and hasn't ordered in ${c.daysSinceOrder} days`,
         body: `${c.segment} account, still “${c.status}” in the CRM. Unpaid invoices up to ${c.oldestLate} days late and no new order since ${c.lastOrder}: a churn risk hiding behind an open balance.`,
-        action: 'Have the account owner call this week: collect, and find out why orders stopped.' });
+        action: 'Have the account owner call this week: collect, and find out why orders stopped.', impact: c.overdue, confidence: 'High', calc: `Unpaid invoices past due, and days since the CRM last-order date (${c.lastOrder})` });
   const sus = dm.campaigns?.filter(c => c.clicks > 0 && c.tagged < 0.5).sort((a, b) => a.tagged - b.tagged)[0];
   if (sus) out.push({ id: 'x-untagged-' + sus.campaign, kind: 'anomaly', severity: 'warning', source: 'Paid media × Website', view: 'datamodel', metric: 'Clicks that arrive tagged', value: (sus.tagged * 100).toFixed(0) + '%',
     title: `Only ${(sus.tagged * 100).toFixed(0)}% of ${sus.campaign} clicks reach the site tagged`,
-    body: `${f0(sus.clicks)} ad clicks, but just ${f0(sus.sessions)} sessions carry the campaign tag${dm.untagged ? `; ${f0(dm.untagged.sessions)} ${dm.untagged.source} sessions arrive as “(not set)”` : ''}. Every other campaign lands above ${Math.floor(Math.min(...(dm.campaigns ?? []).filter(c => c !== sus).map(c => c.tagged)) * 100)}%, so its site results are under-counted.`,
+    body: `${f0(sus.clicks)} ad clicks, but just ${f0(sus.sessions)} sessions carry the campaign tag${dm.untagged ? `; ${f0(dm.untagged.sessions)} ${dm.untagged.source} sessions arrive as “(not set)”` : ''}. ${(() => { const rest = (dm.campaigns ?? []).filter(c => c !== sus && c.clicks > 0).map(c => c.tagged); return rest.length ? `Every other campaign lands above ${Math.floor(Math.min(...rest) * 100)}%, so ` : 'So '; })()}its site results are under-counted.`,
+    calc: `Tagged sessions ÷ ad clicks = ${f0(sus.sessions)} ÷ ${f0(sus.clicks)} = ${(sus.tagged * 100).toFixed(0)}%`, confidence: 'High',
     action: `Fix the UTM campaign tag on the ${sus.platform} ads, then re-check this rate.` });
   const drop = web?.anomalies.find(a => a.change < 0);
   if (dm.spendTrafficR !== null && dm.spendTrafficR > 0.6 && drop) out.push({ id: 'x-spend-traffic', kind: 'performance', severity: 'info', source: 'Paid media × Website', view: 'datamodel', metric: 'Spend ↔ paid sessions', value: 'r = ' + dm.spendTrafficR.toFixed(2),
@@ -262,30 +284,32 @@ function buildInsights(x: { marketing: Model['marketing']; web: Model['web']; fi
   if (web) for (const a of web.anomalies.slice(0, 2)) out.push({ id: 'web-anom-' + a.source, kind: 'anomaly', severity: a.change < 0 ? 'critical' : 'success', source: 'Website analytics', view: 'reports',
     title: `${a.source} traffic ${a.change < 0 ? 'dropped' : 'jumped'} ${Math.abs(a.change * 100).toFixed(0)}%`,
     body: `Over the last 5 days ${a.source} averaged ${f0(a.recent)} sessions a day against ${f0(a.baseline)} in the 4 weeks before.`,
-    metric: 'Sessions / day', value: f0(a.recent), change: a.change * 100, spark: a.spark,
-    action: a.change < 0 ? `Check tracking, recent site releases and ranking changes for ${a.source}.` : `Find what drove the ${a.source} spike and repeat it.` });
+    metric: 'Sessions / day', value: f0(a.recent), change: a.change * 100, spark: a.spark, confidence: Math.abs(a.z) >= 5 ? 'High' : 'Medium',
+    calc: `(last 5 days − prior 28 days) ÷ prior = (${f0(a.recent)} − ${f0(a.baseline)}) ÷ ${f0(a.baseline)} = ${(a.change * 100).toFixed(0)}%; ${Math.abs(a.z) >= 99 ? 'far' : Math.abs(a.z).toFixed(1) + ' standard errors'} outside normal day-to-day variation`,
+    action: a.change < 0 ? (/referral/i.test(a.source) ? `Ask ${a.source.split(' /')[0]} whether the link to your site was moved or removed, and check its landing page for a broken redirect.` : `Check tracking, recent site releases and ranking changes for ${a.source}.`) : `Find what drove the ${a.source} spike and repeat it.` });
   if (mk && mk.platforms.length) {
     const best = [...mk.platforms].filter(p => p.spend > 0).sort((a, b) => b.roi - a.roi)[0];
     const worst = [...mk.platforms].filter(p => p.spend > 0).sort((a, b) => a.roi - b.roi)[0];
     if (best && best.roi > s.roiBenchmark) out.push({ id: 'mk-best', kind: 'opportunity', severity: 'info', source: 'Marketing', view: 'analytics',
       title: `${best.name} returns ${best.roi.toFixed(0)}%, above the ${s.roiBenchmark}% benchmark`, body: `${best.name} turned ${$(best.spend)} of spend into ${$(best.revenue)} revenue at ${$(best.cpa)} per conversion.${worst && worst !== best ? ` ${worst.name} is lowest at ${worst.roi.toFixed(0)}%.` : ''}`,
-      metric: 'ROI', value: best.roi.toFixed(0) + '%', change: best.roi - s.roiBenchmark, spark: mk.daily.slice(-14).map(d => d.revenue),
+      metric: 'ROI', value: best.roi.toFixed(0) + '%', change: best.roi - s.roiBenchmark, spark: mk.daily.slice(-14).map(d => d.revenue), confidence: 'High',
+      calc: `ROI = (revenue − spend) ÷ spend = (${$(best.revenue)} − ${$(best.spend)}) ÷ ${$(best.spend)} = ${best.roi.toFixed(0)}%`,
       action: worst && worst !== best ? `Move 10–20% of ${worst.name} budget to ${best.name} and watch CPA for two weeks.` : `Raise ${best.name} budget in steps while CPA holds.` });
     if (worst && worst.roi < s.roiBenchmark * 0.6 && worst !== best) out.push({ id: 'mk-worst', kind: 'risk', severity: 'warning', source: 'Marketing', view: 'analytics',
       title: `${worst.name} is below benchmark at ${worst.roi.toFixed(0)}% ROI`, body: `${$(worst.spend)} spent for ${$(worst.revenue)} revenue. CTR ${worst.ctr.toFixed(2)}%, conversion rate ${worst.cvr.toFixed(2)}%.`,
-      metric: 'ROI', value: worst.roi.toFixed(0) + '%', change: worst.roi - s.roiBenchmark, action: `Cut the weakest ${worst.name} campaigns or change targeting before the next budget cycle.` });
+      metric: 'ROI', value: worst.roi.toFixed(0) + '%', change: worst.roi - s.roiBenchmark, impact: worst.spend, confidence: 'High', calc: `ROI = (revenue − spend) ÷ spend = (${$(worst.revenue)} − ${$(worst.spend)}) ÷ ${$(worst.spend)} = ${worst.roi.toFixed(0)}%`, action: `Cut the weakest ${worst.name} campaigns or change targeting before the next budget cycle.` });
     if (mk.weekendCpa && mk.weekdayCpa && mk.weekendCpa < mk.weekdayCpa * 0.9) { const ch = pct(mk.weekendCpa, mk.weekdayCpa); out.push({ id: 'mk-weekend', kind: 'opportunity', severity: 'info', source: 'Marketing', view: 'dashboard',
       title: `Weekend conversions cost ${Math.abs(ch * 100).toFixed(0)}% less`, body: `A weekend conversion costs ${$(mk.weekendCpa)} against ${$(mk.weekdayCpa)} on weekdays, yet weekend spend is ${$(mk.weekday[6].spend)} a day against ${$(mk.weekday[3].spend)} midweek.`,
       metric: 'Weekend CPA', value: $(mk.weekendCpa), change: ch * 100, spark: mk.weekday.map(w => w.cpa), action: 'Test a 30% weekend budget increase for two weeks.' }); }
     const rc = pct(mk.roi, mk.prevRoi);
-    if (mk.p.spend && Math.abs(mk.roi - mk.prevRoi) > 15) out.push({ id: 'mk-roi-trend', kind: 'performance', severity: mk.roi > mk.prevRoi ? 'success' : 'warning', source: 'Marketing', view: 'reports',
+    if (mk.p.spend && mk.p.spend > mk.t.spend * 0.2 && Math.abs(mk.roi - mk.prevRoi) > 15) out.push({ id: 'mk-roi-trend', kind: 'performance', severity: mk.roi > mk.prevRoi ? 'success' : 'warning', source: 'Marketing', view: 'reports',
       title: `Marketing ROI ${mk.roi > mk.prevRoi ? 'improved' : 'slipped'} to ${mk.roi.toFixed(0)}%`, body: `Previous ${s.range} days: ${mk.prevRoi.toFixed(0)}%. Spend ${$(mk.t.spend)} (${pct(mk.t.spend, mk.p.spend) >= 0 ? '+' : ''}${(pct(mk.t.spend, mk.p.spend) * 100).toFixed(0)}%).`,
       metric: 'ROI', value: mk.roi.toFixed(0) + '%', change: rc * 100, spark: mk.daily.slice(-21).map(d => d.spend ? (d.revenue - d.spend) / d.spend * 100 : 0), action: mk.roi > mk.prevRoi ? 'Note which campaigns drove it and protect their budgets.' : 'Review the campaigns whose ROI fell most.' });
   }
   if (fin) {
     if (fin.overdue > 0) out.push({ id: 'fin-overdue', kind: 'risk', severity: fin.overdue > fin.outstanding * 0.4 ? 'critical' : 'warning', source: 'Invoices', view: 'reports',
       title: `${fin.overdueList.length} invoices overdue, ${$(fin.overdue)} outstanding`, body: `Oldest: ${fin.overdueList.slice(0, 3).map(r => `${str(r.client)} ${$(num(r.amount))} (${num(r.daysOutstanding)} days late)`).join('; ')}.`,
-      metric: 'Overdue', value: $(fin.overdue), action: 'Send reminders today and escalate anything over 30 days.' });
+      metric: 'Overdue', value: $(fin.overdue), impact: fin.overdue, confidence: 'High', calc: `Sum of ${fin.overdueList.length} unpaid invoices whose due date is before today; days late = today − due date`, action: 'Send reminders today and escalate anything over 30 days.' });
     if (fin.dtp.length >= 4) { const a = fin.dtp.slice(-3), b = fin.dtp.slice(-6, -3); const ra = sum(a, z => z.days) / a.length, rb = b.length ? sum(b, z => z.days) / b.length : ra; if (ra > rb * 1.12) out.push({ id: 'fin-dtp', kind: 'risk', severity: 'warning', source: 'Invoices', view: 'reports',
       title: `Clients are paying slower: ${ra.toFixed(0)} days on average`, body: `Average days to pay rose from ${rb.toFixed(0)} to ${ra.toFixed(0)} over the last quarter.`, metric: 'Days to pay', value: ra.toFixed(0), change: pct(ra, rb) * 100, spark: fin.dtp.map(z => z.days), action: 'Tighten terms for the slowest clients or offer an early-payment discount.' }); }
   }
@@ -293,14 +317,14 @@ function buildInsights(x: { marketing: Model['marketing']; web: Model['web']; fi
     const worst = [...cus.segments].filter(g => g.count >= 10).sort((a, b) => b.churnRate - a.churnRate)[0];
     if (worst && worst.churnRate > cus.churnRate * 1.15) out.push({ id: 'cus-churn', kind: 'risk', severity: worst.churnRate > 0.25 ? 'critical' : 'warning', source: 'Customers', view: 'analytics',
       title: `${worst.name} churn is ${(worst.churnRate * 100).toFixed(0)}%`, body: `${worst.churned} of ${worst.count} ${worst.name} customers have churned, against ${(cus.churnRate * 100).toFixed(0)}% overall. Average lifetime value in this segment is ${$(worst.ltv)}.`,
-      metric: 'Churn', value: (worst.churnRate * 100).toFixed(0) + '%', change: (worst.churnRate - cus.churnRate) * 100, action: `Schedule reviews with the at-risk ${worst.name} accounts this month.` });
+      metric: 'Churn', value: (worst.churnRate * 100).toFixed(0) + '%', change: (worst.churnRate - cus.churnRate) * 100, confidence: worst.count >= 30 ? 'High' : 'Medium', calc: `Churned ÷ all customers in the segment = ${worst.churned} ÷ ${worst.count}; churned = CRM status says so, or no order for 120+ days`, action: `Schedule reviews with the at-risk ${worst.name} accounts this month.` });
   }
   const rm = x.revenueMonthly.filter(m => !isNaN(m.revenue) && m.revenue > 0);
   const hit = rm.filter(m => m.revenue >= s.monthlyTarget);
   if (rm.length >= 2 && hit.length && hit[hit.length - 1] === rm[rm.length - 2]) out.push({ id: 'rev-target', kind: 'milestone', severity: 'success', source: 'Revenue', view: 'dashboard',
     title: `${rm[rm.length - 2].month} beat the revenue target`, body: `${$(rm[rm.length - 2].revenue)} against a ${$(s.monthlyTarget)} target. ${hit.length} of the last ${rm.length} months were on target.`, metric: 'Revenue', value: $(rm[rm.length - 2].revenue), spark: rm.map(m => m.revenue), action: 'Write down what was different that month and repeat it.' });
   if (x.forecast && x.forecast.next < s.monthlyTarget && rm.length) out.push({ id: 'rev-forecast', kind: 'risk', severity: 'warning', source: 'Revenue', view: 'analytics',
-    title: `Next month is on course for ${$(x.forecast.next)}, under target`, body: `At the current trend (${x.forecast.slope >= 0 ? '+' : '-'}${$(Math.abs(x.forecast.slope))} a month), next month lands ${$(s.monthlyTarget - x.forecast.next)} short of the ${$(s.monthlyTarget)} target.`, metric: 'Forecast', value: $(x.forecast.next), action: 'Bring forward pipeline or campaign spend to close the gap.' });
+    title: `Next month is on course for ${$(x.forecast.next)}, under target`, body: `At the current trend (${x.forecast.slope >= 0 ? '+' : '-'}${$(Math.abs(x.forecast.slope))} a month), next month lands ${$(s.monthlyTarget - x.forecast.next)} short of the ${$(s.monthlyTarget)} target.`, metric: 'Forecast', value: $(x.forecast.next), impact: s.monthlyTarget - x.forecast.next, confidence: 'Medium', calc: `Straight-line trend through the last ${x.forecast.months} complete months; 90% of outcomes within ±${$(x.forecast.band)}`, action: 'Bring forward pipeline or campaign spend to close the gap.' });
   const order = { critical: 0, warning: 1, info: 2, success: 3 };
   return out.sort((a, b) => order[a.severity] - order[b.severity]);
 }

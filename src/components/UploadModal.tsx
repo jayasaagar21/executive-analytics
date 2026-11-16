@@ -11,7 +11,7 @@ import { TEMPLATES } from '../lib/sample';
 import { saveFile } from '../lib/claude';
 
 interface Item { file: File; type: DocumentType | 'auto'; parsed?: ParseResult; error?: string; busy: boolean; folderId?: string }
-const MAX = 50 * 1024 * 1024;
+const MAX = 300 * 1024 * 1024;
 
 export function UploadModal({ onClose }: { onClose: () => void }) {
   const { addFromFile, settings } = useData();
@@ -31,7 +31,7 @@ export function UploadModal({ onClose }: { onClose: () => void }) {
     const list = [...files].filter(f => /\.(xlsx|xls|csv)$/i.test(f.name));
     const rejected = [...files].length - list.length;
     if (rejected) toast(`${rejected} file${rejected > 1 ? 's were' : ' was'} skipped: only .xlsx, .xls and .csv are supported.`, 'error');
-    const ok = list.filter(f => f.size <= MAX); if (ok.length < list.length) toast('Files over 50 MB were skipped.', 'error');
+    const ok = list.filter(f => f.size <= MAX); if (ok.length < list.length) toast('Files over 300 MB were skipped.', 'error');
     const start = items.length;
     setItems(xs => [...xs, ...ok.map(file => ({ file, type: 'auto' as const, busy: true }))]);
     ok.forEach((f, k) => analyse(f, 'auto', start + k));
@@ -55,7 +55,7 @@ export function UploadModal({ onClose }: { onClose: () => void }) {
         className={`rounded-xl border-2 border-dashed grid place-items-center gap-1.5 py-8 px-4 text-center cursor-pointer transition-colors ${drag ? 'border-accent bg-accent-soft' : 'border-line-strong hover:border-accent'}`}>
         <UploadCloud size={28} className="text-accent" />
         <p className="font-semibold">Drop spreadsheets here, or click to choose</p>
-        <p className="text-[12.5px] text-muted">Excel or CSV, up to 50 MB each. The type is detected from the column headers.</p>
+        <p className="text-[12.5px] text-muted">Excel or CSV, up to 300 MB each, read in the background. The type is detected from the column headers.</p>
         <input ref={input} id="file-input" type="file" multiple accept=".xlsx,.xls,.csv" className="hidden" onChange={e => { if (e.target.files) add(e.target.files); e.target.value = ''; }} />
       </div>
 
